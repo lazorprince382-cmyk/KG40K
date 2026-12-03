@@ -705,11 +705,7 @@ function inFinanceDesk() {
   return state.role==="Finance Officer"||state.executiveWorkspace==="finance";
 }
 function canCreditsDisburse(){
-  const email=String(state.user?.email||"").trim().toLowerCase();
-  return email==="nakayiza.baraza.olivia@gmail.com"
-    && state.role==="Credits Officer"
-    && !isExecutiveReadOnly()
-    && Boolean(state.credits?.access?.canEdit);
+  return Boolean(state.credits?.access?.canDisburse);
 }
 function navAlertDot(show){
   return show?`<span class="nav-alert-dot" aria-hidden="true"></span>`:"";

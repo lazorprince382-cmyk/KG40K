@@ -1045,6 +1045,12 @@ async function buildAvailableWorkspaces(user){
       isHead:Boolean(row.isHead),fromAssignment:true
     });
   }
+  const creditReviewers=await (await getLoanApprovals()).committeeReviewers("credits");
+  if(creditReviewers.some(reviewer=>Number(reviewer.id)===Number(user.id))&&!seen.has("dept:credits")){
+    push({id:"dept:credits",type:"department",code:"credits",role:"Credits Officer",label:"Credit Committee",
+      title:"Credit Committee workspace",subtitle:"Approved loans and disbursement",level:1,canEdit:false,canApprove:true,
+      isHead:false,fromAssignment:false,committeeMember:true});
+  }
   const primaryCode=roleToDepartmentCode(user.role);
   if(user.role&&user.role!=="Member"&&user.role!=="System Admin"){
     const assignedPrimary=assignments.find(a=>a.code===primaryCode);
@@ -3207,6 +3213,11 @@ app.get("/api/finance/search",auth,requireFinance("view"),asyncRoute(async(req,r
 function requireCredits(action="view",{allowFinanceView=false}={}) {
   return asyncRoute(async(req,res,next)=>{
     let access=await departmentPermission(req.user,"credits",action);
+    if(!access&&action==="view"){
+      const reviewers=await (await getLoanApprovals()).committeeReviewers("credits");
+      if(reviewers.some(reviewer=>Number(reviewer.id)===Number(req.user.id)))
+        access={authority_level:1,can_view:true,can_create:false,can_edit:false,can_approve:false,is_head:false,position_title:"Credit Committee"};
+    }
     if(!access&&allowFinanceView&&action==="view"){
       const finance=await departmentPermission(req.user,"finance","view");
       if(finance)access={...finance,can_view:true,can_create:false,can_edit:false,can_approve:false,is_head:false,position_title:"Finance oversight"};
@@ -3503,7 +3514,8 @@ app.get("/api/credits/command-center",auth,requireCredits("view",{allowFinanceVi
       Number(depositSummary.rows[0].repayments_month)>0&&{key:"credits:repayments-month",level:"info",title:`Repayments this month total UGX ${Number(depositSummary.rows[0].repayments_month).toLocaleString()}`,createdAt:transactionsResult.rows.find(x=>x.type==="Loan repayment"&&x.status==="completed")?.verifiedAt||transactionsResult.rows.find(x=>x.type==="Loan repayment"&&x.status==="completed")?.createdAt}
     ].filter(Boolean).filter(n=>!hiddenCreditsNotes.has(n.key)),
     access:{authorityLevel:req.creditsAccess.authority_level,canCreate:Boolean(req.creditsAccess.can_create),
-      canEdit:Boolean(req.creditsAccess.can_edit),canApprove:Boolean(req.creditsAccess.can_approve)},
+      canEdit:Boolean(req.creditsAccess.can_edit),canApprove:Boolean(req.creditsAccess.can_approve),
+      canDisburse:Boolean(req.creditsAccess.can_edit||(await (await getLoanApprovals()).committeeReviewers("credits")).some(reviewer=>Number(reviewer.id)===Number(req.user.id)))},
     primaryCreditsOfficer:primaryCreditsOfficer?.name||null,
     verificationQueue:pendingMemberVerifications.slice(0,10).map(t=>({id:t.id,type:t.type,reference:t.reference,member:t.member,
       memberNumber:t.memberNumber,amount:t.amount,loanReference:t.loanReference,createdAt:t.createdAt,hasEvidence:t.hasEvidence}))
@@ -3614,39 +3626,47 @@ async function applyLoanRepayment(client,loanId,amount,options={}){
     await client.query("UPDATE loans SET balance=$1,status='active' WHERE id=$2",[newBalance,loan.id]);
     return {loan,chargeApplied,interestApplied,principalApplied,newBalance,settledEarlyFull:true,settledPrincipalOnly:true};
   }
-  let payingCurrentInstallment=true;
-  for(const schedule of schedules){
-    if(remaining<=0)break;
-    let interestPart=0,principalPart=0;
-    const interestDue=Math.max(0,Number(schedule.interest)-Number(schedule.interest_paid||0));
-    const principalDue=Math.max(0,Number(schedule.principal)-Number(schedule.principal_paid||0));
-    if(payingCurrentInstallment){
-      interestPart=Math.min(remaining,interestDue);
-      remaining-=interestPart;
-      principalPart=Math.min(remaining,principalDue);
-      remaining-=principalPart;
-      payingCurrentInstallment=false;
-    }else{
-      // Surplus after the current installment reduces the next month's principal first.
-      principalPart=Math.min(remaining,principalDue);
-      remaining-=principalPart;
-      interestPart=Math.min(remaining,interestDue);
-      remaining-=interestPart;
-    }
-    interestApplied+=interestPart; principalApplied+=principalPart;
-    const newInterest=Number(schedule.interest_paid||0)+interestPart;
-    const newPrincipal=Number(schedule.principal_paid||0)+principalPart;
-    const newPaid=newInterest+newPrincipal;
-    const paid=newInterest>=Number(schedule.interest)-0.005&&newPrincipal>=Number(schedule.principal)-0.005;
-    await client.query(`UPDATE loan_repayment_schedule SET interest_paid=$1,principal_paid=$2,paid_amount=$3,status=$4,
-      paid_at=CASE WHEN $4='paid' THEN NOW() ELSE paid_at END WHERE id=$5`,[newInterest,newPrincipal,newPaid,paid?"paid":"partial",schedule.id]);
+  const current=schedules[0];
+  const interestDue=current?Math.max(0,Number(current.interest)-Number(current.interest_paid||0)):0;
+  const interestPart=Math.min(remaining,interestDue);
+  remaining-=interestPart; interestApplied+=interestPart;
+  const principalPart=Math.min(remaining,Number(loan.balance));
+  remaining-=principalPart; principalApplied+=principalPart;
+  if(remaining>0.005){const error=new Error("Repayment exceeds the outstanding principal, current interest and charges");error.status=400;throw error;}
+  if(current){
+    const newInterest=Number(current.interest_paid||0)+interestPart;
+    const newPrincipal=Number(current.principal_paid||0)+principalPart;
+    const paidAmount=newInterest+newPrincipal;
+    const closed=principalPart>0||newInterest>=Number(current.interest)-0.005;
+    const schedulePrincipal=principalPart>0?newPrincipal:Number(current.principal);
+    const scheduleInterest=Number(current.interest);
+    await client.query(`UPDATE loan_repayment_schedule SET principal=$1,interest=$2,total_due=$3,
+      principal_paid=$4,interest_paid=$5,paid_amount=$6,status=$7,paid_at=CASE WHEN $7='paid' THEN NOW() ELSE paid_at END WHERE id=$8`,
+      [schedulePrincipal,scheduleInterest,roundMoney(schedulePrincipal+scheduleInterest),newPrincipal,newInterest,paidAmount,closed?"paid":"partial",current.id]);
   }
-  if(remaining>0.005){const error=new Error("Repayment exceeds outstanding interest and principal");error.status=400;throw error;}
   const newBalance=Math.max(0,Number(loan.balance)-principalApplied);
-  const outstanding=(await client.query(`SELECT
-    COALESCE((SELECT SUM(amount-paid_amount) FROM loan_charges WHERE loan_id=$1 AND status IN ('outstanding','partial') AND charge_type <> 'Processing fee'),0)+
-    COALESCE((SELECT SUM((interest-interest_paid)+(principal-principal_paid)) FROM loan_repayment_schedule WHERE loan_id=$1 AND status<>'paid'),0) AS total`,[loan.id])).rows[0];
-  const completed=newBalance<0.005&&Number(outstanding.total)<0.005;
+  const unpaidCharges=Number((await client.query(`SELECT COALESCE(SUM(amount-paid_amount),0)::float AS total FROM loan_charges
+    WHERE loan_id=$1 AND status IN ('outstanding','partial') AND charge_type<>'Processing fee'`,[loan.id])).rows[0].total||0);
+  const completed=newBalance<0.005&&unpaidCharges<0.005;
+  if(completed){
+    await client.query(`UPDATE loan_repayment_schedule SET interest_paid=interest,principal_paid=principal,paid_amount=total_due,status='paid',paid_at=COALESCE(paid_at,NOW())
+      WHERE loan_id=$1 AND status<>'paid'`,[loan.id]);
+  }else if(principalApplied>0&&schedules.length>1){
+    const future=schedules.slice(1);
+    const product=(await client.query("SELECT annual_rate FROM loan_products WHERE id=$1",[loan.product_id])).rows[0];
+    const rate=Number(product?.annual_rate||24)/1200,months=future.length;
+    const payment=rate?roundMoney(newBalance*rate*Math.pow(1+rate,months)/(Math.pow(1+rate,months)-1)):roundMoney(newBalance/months);
+    let balance=newBalance;
+    for(const row of future){
+      const interest=roundMoney(balance*rate);
+      const principal=roundMoney(Math.min(balance,Math.max(0,payment-interest)));
+      const total=roundMoney(principal+interest);
+      await client.query(`UPDATE loan_repayment_schedule SET opening_balance=$1,principal=$2,interest=$3,total_due=$4,
+        principal_paid=0,interest_paid=0,paid_amount=0,status=CASE WHEN due_date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END,paid_at=NULL WHERE id=$5`,
+        [balance,principal,interest,total,row.id]);
+      balance=roundMoney(Math.max(0,balance-principal));
+    }
+  }
   await client.query("UPDATE loans SET balance=$1,status=$2 WHERE id=$3",[newBalance,completed?"completed":"active",loan.id]);
   return {loan,chargeApplied,interestApplied,principalApplied,newBalance,settledPrincipalOnly:false};
 }
@@ -3739,9 +3759,12 @@ app.post("/api/credits/repayments",auth,optionalReceiptUpload,asyncRoute(async(r
           const settlementCap=Number(loan.balance)+firstInterest;
           if(amount>settlementCap+0.005){const error=new Error("Pay in full uses remaining principal plus first-month interest");error.status=400;throw error;}
         }else{
-          const scheduleDue=(await client.query(`SELECT COALESCE(SUM((interest-interest_paid)+(principal-principal_paid)),0)::float AS total
-            FROM loan_repayment_schedule WHERE loan_id=$1 AND status<>'paid'`,[loan.id])).rows[0];
-          if(amount>Number(scheduleDue.total)+0.005){const error=new Error("Repayment exceeds outstanding interest and principal");error.status=400;throw error;}
+          const currentInterest=Number((await client.query(`SELECT COALESCE(interest-interest_paid,0)::float AS amount
+            FROM loan_repayment_schedule WHERE loan_id=$1 AND status<>'paid' ORDER BY installment_number LIMIT 1`,[loan.id])).rows[0]?.amount||0);
+          const fees=Number((await client.query(`SELECT COALESCE(SUM(amount-paid_amount),0)::float AS amount FROM loan_charges
+            WHERE loan_id=$1 AND status IN ('outstanding','partial') AND charge_type<>'Processing fee'`,[loan.id])).rows[0].amount||0);
+          const repaymentCap=Number(loan.balance)+currentInterest+fees;
+          if(amount>repaymentCap+0.005){const error=new Error("Repayment exceeds outstanding principal, current interest and charges");error.status=400;throw error;}
         }
         const noteParts=[String(b.notes||"").trim(),settleEarlyFull?settlementMarker:""].filter(Boolean);
         const row=(await client.query(`INSERT INTO transactions
@@ -5754,15 +5777,11 @@ async function completeLoanDisbursement(client,{loan,disbursement,method,destina
   return {netCash,processingFee,fullAmount,feeRate,financeEntry};
 }
 app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
-  if(req.user.role==="Executive Officer")
-    return res.status(403).json({error:"Disbursement is reserved for the Credits Officer (Nakayiza Baraza Olivia). Executive can only authorize."});
-  const disburserEmail=String(req.user.email||"").trim().toLowerCase();
-  if(disburserEmail!=="nakayiza.baraza.olivia@gmail.com")
-    return res.status(403).json({error:"Only Nakayiza Baraza Olivia can disburse approved loans"});
-  if(req.user.role!=="Credits Officer"&&req.user.role!=="System Admin")
-    return res.status(403).json({error:"Only the Credits Officer can disburse an approved loan"});
-  if(!await departmentPermission(req.user,"credits","edit"))
-    return res.status(403).json({error:"Credits disbursement authority is required"});
+  const committee=(await (await getLoanApprovals()).committeeReviewers("credits"))
+    .some(reviewer=>Number(reviewer.id)===Number(req.user.id));
+  const creditsEditor=Boolean(await departmentPermission(req.user,"credits","edit"));
+  if(!committee&&!creditsEditor)
+    return res.status(403).json({error:"Active Credit Committee membership or Credits editing authority is required to disburse"});
   const allowedMethods=new Set(["Cash","Mobile Money","Bank transfer","Cheque"]);
   const method=String(req.body.method||"").trim();
   if(!allowedMethods.has(method))
