@@ -5524,7 +5524,8 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   const borrowerCover=Math.min(amount, securityCapacity(borrowerSavings));
   const remainingToCover=Math.max(0, Math.round((amount-borrowerCover)*100)/100);
   // When the borrower's 75% savings security fully covers the loan, guarantors are not required.
-  const guarantorIds=savingsSecurity&&remainingToCover>0?[...new Set([...(Array.isArray(b.guarantorIds)?b.guarantorIds:[]),b.guarantorId].map(Number).filter(Boolean))]:[];
+  const submittedGuarantorIds=Array.isArray(b.guarantorIds)?b.guarantorIds:b.guarantorIds?[b.guarantorIds]:[];
+  const guarantorIds=savingsSecurity&&remainingToCover>0?[...new Set([...submittedGuarantorIds,b.guarantorId].map(Number).filter(Number.isInteger).filter(id=>id>0))]:[];
   if(guarantorIds.includes(Number(memberId)))return res.status(400).json({error:"A member cannot guarantee their own loan"});
   const guarantors=guarantorIds.length?(await query(`SELECT m.id,m.full_name,m.savings_balance::float AS savings,u.id AS user_id,
     COALESCE((SELECT COUNT(*) FROM loan_guarantors active_guarantee
