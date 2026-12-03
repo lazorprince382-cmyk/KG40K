@@ -1,0 +1,3 @@
+ALTER TABLE loan_repayment_schedule
+  ADD COLUMN IF NOT EXISTS principal_waived NUMERIC(18,2) NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS interest_waived NUMERIC(18,2) NOT NULL DEFAULT 0;

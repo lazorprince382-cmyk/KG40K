@@ -3259,8 +3259,8 @@ app.get("/api/credits/command-center",auth,requireCredits("view",{allowFinanceVi
       COALESCE((SELECT SUM(s.paid_amount) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),0)::float AS "totalPaid",
       COALESCE((SELECT SUM(s.interest) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),
         ROUND((l.amount*(p.annual_rate/1200.0)*(l.term_months+1)/2.0)::numeric,2))::float AS "totalInterest",
-      ROUND(LEAST(l.balance,COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),l.balance))::numeric,2)::float AS "principalRemaining",
-      COALESCE((SELECT ROUND(SUM(GREATEST(s.interest-COALESCE(s.interest_paid,0),0))::numeric,2) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),0)::float AS "interestRemaining",
+      ROUND(LEAST(l.balance,COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),l.balance))::numeric,2)::float AS "principalRemaining",
+      COALESCE((SELECT ROUND(SUM(GREATEST(s.interest-COALESCE(s.interest_paid,0)-COALESCE(s.interest_waived,0),0))::numeric,2) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),0)::float AS "interestRemaining",
       COALESCE((SELECT ROUND(SUM(COALESCE(s.principal_paid,0))::numeric,2) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),0)::float AS "principalPaid",
       COALESCE((SELECT ROUND(SUM(COALESCE(s.interest_paid,0))::numeric,2) FROM loan_repayment_schedule s WHERE s.loan_id=l.id),0)::float AS "interestPaid",
       COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c WHERE c.loan_id=l.id AND c.status IN ('outstanding','partial') AND c.charge_type <> 'Processing fee' AND c.charge_type <> 'Late payment penalty'),0)::float
@@ -5532,6 +5532,36 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   await audit({userId:req.user.id,action:directRitahShortcut?"RITAH_DIRECT_LOAN_SHORTCUT":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directRitahShortcut?" - committee and Executive stages bypassed for direct disbursement":""}`,...metadata(req)});
   res.status(201).json({id:row.id,reference:ref,status:initialStatus,maximumEligible:policyMaximum,processingFee,borrowerCover,remainingToCover,guarantorsRequired:pledges.length,supportingDocuments:supportingFiles.length});
 }));
+app.post("/api/loans/:id/complete-rounding",auth,asyncRoute(async(req,res)=>{
+  if(!await departmentPermission(req.user,"credits","edit"))return res.status(403).json({error:"Credits editing authority is required"});
+  const result=await transaction(async client=>{
+    const loan=(await client.query("SELECT id,reference,status,balance FROM loans WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+    if(!loan||!["active","overdue"].includes(loan.status)){const error=new Error("Only an active loan can be completed");error.status=409;throw error;}
+    const totals=(await client.query(`SELECT
+      COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=$1),0)::float AS principal,
+      COALESCE((SELECT SUM(GREATEST(s.interest-COALESCE(s.interest_paid,0)-COALESCE(s.interest_waived,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=$1),0)::float AS interest,
+      COALESCE((SELECT SUM(GREATEST(c.amount-COALESCE(c.paid_amount,0),0)) FROM loan_charges c WHERE c.loan_id=$1 AND c.status IN ('outstanding','partial') AND c.charge_type<>'Processing fee'),0)::float AS charges,
+      EXISTS(SELECT 1 FROM transactions t WHERE t.loan_id=$1 AND t.type='Loan repayment' AND t.status IN ('pending','pending_finance_review')) AS pending_repayment`,[loan.id])).rows[0];
+    const principal=Math.max(0,Number(totals.principal||0)),interest=Math.max(0,Number(totals.interest||0)),charges=Math.max(0,Number(totals.charges||0));
+    if(Number(loan.balance)>1||principal>0.01||interest+charges>1||charges>0.01||totals.pending_repayment){
+      const error=new Error("This loan still has more than UGX 1 outstanding, unpaid charges, or a pending repayment");error.status=409;throw error;
+    }
+    const waived=roundMoney(principal+interest);
+    await client.query(`UPDATE loan_repayment_schedule SET
+      principal_waived=principal_waived+GREATEST(0,principal-principal_paid-principal_waived),
+      interest_waived=interest_waived+GREATEST(0,interest-interest_paid-interest_waived),
+      status='paid',paid_at=COALESCE(paid_at,NOW())
+      WHERE loan_id=$1 AND status<>'paid'`,[loan.id]);
+    await client.query("UPDATE loans SET balance=0,status='completed' WHERE id=$1",[loan.id]);
+    await client.query(`INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment)
+      VALUES ($1,'completion','rounding-complete',$2,$3)`,
+      [loan.id,req.user.id,`Closed with UGX ${waived.toFixed(2)} rounding waiver. No cash repayment was recorded.`]);
+    return {loan,waived};
+  });
+  await audit({userId:req.user.id,action:"LOAN_COMPLETED_ROUNDING_WAIVER",entityType:"loan",entityId:String(result.loan.id),
+    details:`${result.loan.reference} completed; UGX ${result.waived.toFixed(2)} waived as rounding, not recorded as cash`,...metadata(req)});
+  res.json({ok:true,status:"completed",waived:result.waived,reference:result.loan.reference});
+}));
 app.delete("/api/loans/:id",auth,asyncRoute(async(req,res)=>{
   if(!await departmentPermission(req.user,"credits","edit"))return res.status(403).json({error:"Credits editing authority is required"});
   const deleted=await transaction(async client=>{
@@ -5918,7 +5948,8 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
     query(`SELECT s.id AS "scheduleId",s.installment_number AS installment,s.due_date AS "dueDate",
       s.opening_balance::float AS "openingBalance",s.principal::float,s.interest::float,
       s.total_due::float AS "totalDue",s.paid_amount::float AS "paidAmount",
-      s.principal_paid::float AS "principalPaid",s.interest_paid::float AS "interestPaid",s.status,
+      s.principal_paid::float AS "principalPaid",s.interest_paid::float AS "interestPaid",
+      s.principal_waived::float AS "principalWaived",s.interest_waived::float AS "interestWaived",s.status,
       CASE
         WHEN s.status='paid' THEN 0
         WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
@@ -5984,10 +6015,10 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
         amountPaid=roundMoney(schedulePaid);
       }
     }
-    const remainingPrincipal=Math.max(0,principal-Number(row.principalPaid||0));
-    const remainingInterest=Math.max(0,interest-Number(row.interestPaid||0));
+    const remainingPrincipal=Math.max(0,principal-Number(row.principalPaid||0)-Number(row.principalWaived||0));
+    const remainingInterest=Math.max(0,interest-Number(row.interestPaid||0)-Number(row.interestWaived||0));
     const outstanding=isPaid?0:roundMoney(remainingPrincipal+remainingInterest+rawPenalty);
-    const remaining=Math.max(0,Number(row.totalDue||0)-schedulePaid);
+    const remaining=Math.max(0,Number(row.totalDue||0)-schedulePaid-Number(row.principalWaived||0)-Number(row.interestWaived||0));
     const totalDueWithPenalty=roundMoney(emi+rawPenalty);
     const amountDue=roundMoney(remaining+rawOutstanding);
     return {

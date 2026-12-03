@@ -3211,7 +3211,7 @@ function creditsActiveLoansView() {
         <div class="credits-row-progress"><div><span>Repayment progress</span><strong>${p.progressPct}%</strong></div><i><u style="width:${p.progressPct}%"></u></i>
           <small>Paid ${money(p.totalPaid)} of ${money(p.totalDue)} · Fee ${money(fee)} · Next ${money(l.nextPaymentAmount||0)}${l.nextDueDate?` on ${new Date(l.nextDueDate).toLocaleDateString()}`:""} (principal + interest + penalty)</small></div>
         ${loanPenaltyBanner(l)}
-        <div class="credits-loan-actions"><button data-credits-member="${l.memberId}">${icons.users} Member</button><button data-loan-detail-id="${l.id}">View details</button>${!isExecutiveReadOnly()&&state.credits?.access?.canEdit?`<button class="approve" data-credits-modal="repayment">Record repayment</button>`:""}</div>
+        <div class="credits-loan-actions"><button data-credits-member="${l.memberId}">${icons.users} Member</button><button data-loan-detail-id="${l.id}">View details</button>${Number(l.balance)<=1&&b.total>0&&b.total<=1&&b.principal<=0.01&&b.penalty<=0.01&&state.credits?.access?.canEdit?`<button class="approve" data-complete-rounding="${l.id}">Complete loan</button>`:""}${!isExecutiveReadOnly()&&state.credits?.access?.canEdit?`<button class="approve" data-credits-modal="repayment">Record repayment</button>`:""}</div>
       </article>`;
     }).join("")||`<div class="exec-empty">No active loans.</div>`}</div>`;
 }
@@ -3569,6 +3569,16 @@ async function deleteRitahLoan(id){
   try{
     await api(`/api/loans/${id}`,{method:"DELETE"});
     await refreshCredits();render();toast("Ritah’s undisbursed loan application was deleted. You can start a new application.");
+  }catch(error){toast(error.message);}
+}
+async function completeRoundingLoan(id){
+  const loan=state.credits?.loans?.find(item=>String(item.id)===String(id));
+  if(!loan)return toast("Loan record not found.");
+  if(!await confirmDialog(`Complete ${loan.reference}? Any remaining balance up to UGX 1 will be recorded as a rounding waiver, not as cash paid.`))return;
+  try{
+    const result=await api(`/api/loans/${id}/complete-rounding`,{method:"POST",body:"{}"});
+    await refreshCredits();render();
+    toast(`${result.reference} marked complete. UGX ${money(result.waived)} was waived as rounding; no cash was added.`);
   }catch(error){toast(error.message);}
 }
 function disbursementMethodLine(d) {
@@ -4659,6 +4669,7 @@ function bind() {
   document.querySelectorAll("[data-credits-modal]").forEach(el=>el.addEventListener("click",()=>openCreditsModal(el.dataset.creditsModal)));
   document.querySelectorAll("[data-credit-decision]").forEach(el=>el.addEventListener("click",()=>creditsLoanDecision(el.dataset.creditsLoan,el.dataset.creditDecision)));
   document.querySelectorAll("[data-credits-disburse]").forEach(el=>el.addEventListener("click",()=>creditsDisburse(el.dataset.creditsDisburse)));
+  document.querySelectorAll("[data-complete-rounding]").forEach(el=>el.addEventListener("click",()=>completeRoundingLoan(el.dataset.completeRounding)));
   document.querySelectorAll("[data-delete-loan]").forEach(el=>el.addEventListener("click",()=>deleteRitahLoan(el.dataset.deleteLoan)));
   document.querySelectorAll("[data-credits-recover]").forEach(el=>el.addEventListener("click",()=>openCreditsModal("recovery",el.dataset.creditsRecover)));
   document.querySelectorAll("[data-credits-waive]").forEach(el=>el.addEventListener("click",()=>waiveCreditCharge(el.dataset.creditsWaive)));
@@ -5408,8 +5419,8 @@ async function openLoanDetails(referenceOrId) {
   } catch(error){toast(error.message);}
 }
 function workflowLabel(stage,action) {
-  const labels={"application":"Application submitted","guarantor-consent":"Guarantor response","officer-review":"Loans officer review","committee-review":"Credit committee decision","executive-authorization":"Executive authorization","disbursement":"Funds disbursed"};
-  const actions={"advisory-reject":"advisory rejection (loan continues)","reject":"rejection","approve":"approval","return":"returned for information","submitted":"submitted","accepted":"accepted","rejected":"rejected","shortcut-authorized":"approved via direct disbursement shortcut (individual committee votes not recorded)"};
+  const labels={"application":"Application submitted","guarantor-consent":"Guarantor response","officer-review":"Loans officer review","committee-review":"Credit committee decision","executive-authorization":"Executive authorization","disbursement":"Funds disbursed","completion":"Loan completion"};
+  const actions={"advisory-reject":"advisory rejection (loan continues)","reject":"rejection","approve":"approval","return":"returned for information","submitted":"submitted","accepted":"accepted","rejected":"rejected","shortcut-authorized":"approved via direct disbursement shortcut (individual committee votes not recorded)","rounding-complete":"completed with a rounding waiver"};
   return `${labels[stage]||stage.replaceAll("-"," ")} - ${actions[action]||action}`;
 }
 
