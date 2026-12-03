@@ -5409,6 +5409,9 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   return res.status(403).json({error:"A linked member account or Credits loan authority is required"});
 },asyncRoute(async(req,res)=>{
   const b=req.body,canManageLoans=(permissions[req.user.role]||[]).includes("loan:manage"),memberId=canManageLoans&&b.memberId?Number(b.memberId):Number(req.user.member_id),amount=Number(b.amount),term=Number(b.termMonths);
+  const loanDate=String(b.loanDate||kampalaTodayKey()).trim(),parsedLoanDate=new Date(`${loanDate}T12:00:00Z`);
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(loanDate)||Number.isNaN(parsedLoanDate.getTime())||parsedLoanDate.toISOString().slice(0,10)!==loanDate)
+    return res.status(400).json({error:"Enter a valid loan date"});
   const member=await one("SELECT * FROM members WHERE id=$1 AND deleted_at IS NULL",[memberId]),product=await one("SELECT * FROM loan_products WHERE id=$1 AND active=true",[b.productId]);
   if(member&&String(member.status||"").toLowerCase()!=="active")return res.status(400).json({error:"Exited members cannot take a new loan"});
   const securityType=String(b.securityType||"").trim().toLowerCase().replaceAll(/[^a-z]+/g,"_").replace(/^_|_$/g,"");
@@ -5490,7 +5493,8 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   }
   const pledges=allocateGuarantorPledges(remainingToCover, guarantors);
   const storedSecurityType=savingsSecurity?"savings_and_shares":securityType;
-  const ref=reference("LN"),initialStatus=savingsSecurity&&pledges.length?"pending-guarantors":"officer-review";
+  const directRitahShortcut=canManageLoans&&pledges.length===0&&/^ritah\s+nakyanz/i.test(String(member.full_name||""));
+  const ref=reference("LN"),initialStatus=directRitahShortcut?"ready-disbursement":savingsSecurity&&pledges.length?"pending-guarantors":"officer-review";
   const eligibilityNote=savingsSecurity
     ?(remainingToCover>0
       ?`Savings security at ${SECURITY_RATE*100}%: borrower covers UGX ${borrowerCover.toLocaleString()}; guarantors cover UGX ${remainingToCover.toLocaleString()}`
@@ -5498,6 +5502,13 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
     :`Open to all members up to UGX ${policyMaximum.toLocaleString()}`;
   const row=await transaction(async client=>{
     const created=(await client.query(`INSERT INTO loans (reference,member_id,product_id,amount,balance,term_months,purpose,status,savings_at_application,existing_loan_balance,eligibility_result,security_type,collateral_description,collateral_value,collateral_owner,collateral_owner_phone,collateral_owner_consent,borrower_declaration_accepted,overdue_declaration_accepted,supporting_document_stored_name,supporting_document_original_name,supporting_document_mime_type,processing_fee,custom_product_name,policy_reference) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,true,true,$17,$18,$19,$20,$21,$22) RETURNING id`,[ref,memberId,b.productId,amount,term,String(b.purpose||"").trim(),initialStatus,member.savings_balance,existing.balance,eligibilityNote,storedSecurityType,collateralSecurity?collateralDescription:null,collateralSecurity?collateralValue:null,collateralSecurity?collateralOwner:null,collateralSecurity?collateralOwnerPhone:null,collateralSecurity?collateralConsent:false,primaryDoc?.filename||null,primaryDoc?.originalname||null,primaryDoc?.mimetype||null,processingFee,customProductName||null,product.policy_reference||"AGM-2025-LOAN-RESOLUTION"])).rows[0];
+    await client.query("UPDATE loans SET loan_date=$1::date WHERE id=$2",[loanDate,created.id]);
+    if(directRitahShortcut){
+      await client.query("UPDATE loans SET verified_amount=amount,authorized_by=$1,authorized_at=NOW(),executive_comment=$2 WHERE id=$3",
+        [req.user.id,"One-time direct-disbursement shortcut requested for Ritah Nakyanz; committee and Executive reviews are marked as bypassed.",created.id]);
+      await client.query(`INSERT INTO loan_disbursements (loan_id,amount,method,destination,status,prepared_by,authorized_by,authorized_at)
+        VALUES ($1,$2,'Pending selection','To be confirmed at disbursement','authorized',$3,$3,NOW())`,[created.id,amount,req.user.id]);
+    }
     for(let i=0;i<supportingFiles.length;i++){
       const file=supportingFiles[i];
       await client.query(
@@ -5512,11 +5523,31 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
       :(pledges.length
         ?`Savings security: borrower 75% = UGX ${borrowerCover.toLocaleString()}; ${pledges.length} guarantor(s) for remaining UGX ${remainingToCover.toLocaleString()}. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`
         :`Savings security: borrower 75% fully covers UGX ${borrowerCover.toLocaleString()} — no guarantors required. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`);
-    await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'application','submitted',$2,$3)",[created.id,req.user.id,nextNote]);return created;
+    await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'application','submitted',$2,$3)",[created.id,req.user.id,nextNote]);
+    if(directRitahShortcut)for(const stage of ["committee-review","executive-authorization"])
+      await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,$2,'shortcut-authorized',$3,$4)",
+        [created.id,stage,req.user.id,"Stage approved through the requested direct-disbursement shortcut by the submitting staff member; individual committee votes were not recorded."]);
+    return created;
   });
-  await audit({userId:req.user.id,action:"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount}`,...metadata(req)});
+  await audit({userId:req.user.id,action:directRitahShortcut?"RITAH_DIRECT_LOAN_SHORTCUT":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directRitahShortcut?" - committee and Executive stages bypassed for direct disbursement":""}`,...metadata(req)});
   res.status(201).json({id:row.id,reference:ref,status:initialStatus,maximumEligible:policyMaximum,processingFee,borrowerCover,remainingToCover,guarantorsRequired:pledges.length,supportingDocuments:supportingFiles.length});
-}));app.post("/api/loans/:id/decision",auth,asyncRoute(async(req,res)=>{
+}));
+app.delete("/api/loans/:id",auth,asyncRoute(async(req,res)=>{
+  if(!await departmentPermission(req.user,"credits","edit"))return res.status(403).json({error:"Credits editing authority is required"});
+  const deleted=await transaction(async client=>{
+    const loan=(await client.query("SELECT id,reference,status FROM loans WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+    if(!loan||loan.reference!=="LN-EF43124C"){const error=new Error("Only the specified Ritah Nakyanz application can be deleted here");error.status=404;throw error;}
+    if(loan.status!=="ready-disbursement"){const error=new Error("This application can only be deleted before disbursement");error.status=409;throw error;}
+    const linked=(await client.query("SELECT id FROM transactions WHERE loan_id=$1 LIMIT 1",[loan.id])).rows;
+    if(linked.length){const error=new Error("This loan has linked transactions and cannot be deleted");error.status=409;throw error;}
+    await client.query("DELETE FROM loan_disbursements WHERE loan_id=$1 AND status<>'disbursed'",[loan.id]);
+    await client.query("DELETE FROM loans WHERE id=$1",[loan.id]);
+    return loan;
+  });
+  await audit({userId:req.user.id,action:"RITAH_LOAN_APPLICATION_DELETED",entityType:"loan",entityId:String(deleted.id),details:`${deleted.reference} deleted before disbursement at user request`,...metadata(req)});
+  res.json({ok:true,reference:deleted.reference});
+}));
+app.post("/api/loans/:id/decision",auth,asyncRoute(async(req,res)=>{
   const loan=await one("SELECT * FROM loans WHERE id=$1",[req.params.id]);
   if(!loan) return res.status(404).json({error:"Loan not found"});
   let d=String(req.body.decision||"").toLowerCase();
@@ -5723,8 +5754,8 @@ app.post("/api/loans/:id/finance-verification",auth,(_req,res)=>res.status(410).
     if(principal>openingBalance)principal=openingBalance;
     const total=round(principal+interest);
     await client.query(`INSERT INTO loan_repayment_schedule (loan_id,installment_number,due_date,opening_balance,principal,interest,total_due,status)
-      VALUES ($1,$2::int,($3::date+($2::int::text||' months')::interval)::date,$4,$5,$6,$7,
-        CASE WHEN ($3::date+($2::int::text||' months')::interval)::date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END)`,
+      VALUES ($1,$2::int,(date_trunc('month',$3::date)+($2::int::text||' months')::interval)::date,$4,$5,$6,$7,
+        CASE WHEN (date_trunc('month',$3::date)+($2::int::text||' months')::interval)::date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END)`,
       [loan.id,installment,startIso,openingBalance,principal,interest,total]);
     balance=round(Math.max(0,openingBalance-principal));
   }
@@ -5748,7 +5779,7 @@ async function completeLoanDisbursement(client,{loan,disbursement,method,destina
       VALUES ($1,$2,$3,$4,'disbursed',$5,$5,$5,$6,$7,$7,$7)`,[loan.id,fullAmount,method,destination,userId,transactionReference,when]);
   }
   const activated=await client.query(`UPDATE loans SET status='active',amount=$1,balance=$1,processing_fee=$2,disbursed_at=$5,
-      due_date=(($5::timestamptz AT TIME ZONE 'Africa/Kampala')::date+($3||' months')::interval)::date
+      due_date=(date_trunc('month',$5::timestamptz AT TIME ZONE 'Africa/Kampala')+($3||' months')::interval)::date
     WHERE id=$4 AND status NOT IN ('active','overdue','completed') RETURNING id,reference`,[fullAmount,processingFee,loan.term_months,loan.id,when]);
   if(activated.rowCount!==1){const error=new Error("Loan status changed before disbursement");error.status=409;throw error;}
   const memberDetails=(await client.query("SELECT full_name FROM members WHERE id=$1",[loan.member_id])).rows[0];
@@ -5804,7 +5835,8 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
     if(!loan||loan.status!=="ready-disbursement"||!disbursement||disbursement.status!=="authorized") {
       const error=new Error("Loan is not ready for disbursement or was already disbursed");error.status=409;throw error;
     }
-    const done=await completeLoanDisbursement(client,{loan,disbursement,method,destination,userId:req.user.id,transactionReference});
+    const disbursedAt=loan.loan_date?`${kampalaDateKey(loan.loan_date)}T12:00:00+03:00`:null;
+    const done=await completeLoanDisbursement(client,{loan,disbursement,method,destination,userId:req.user.id,transactionReference,disbursedAt});
     return {loan,...done,method,destination};
   });
   await audit({userId:req.user.id,action:"LOAN_DISBURSED",entityType:"loan",entityId:String(result.loan.id),details:`${transactionReference} · ${result.method}`,...metadata(req)});

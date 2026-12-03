@@ -190,10 +190,14 @@ window.loanPolicyAcceptanceHtml = loanPolicyAcceptanceHtml;
 window.bindLoanPolicyAcceptance = bindLoanPolicyAcceptance;
 function officialLoanPolicyFields(memberOptionsHtml) {
   const terms = Array.from({ length: 10 }, (_, index) => index + 1);
+  const loanDateField=(state.permissions||[]).includes("loan:manage")
+    ?`<div class="field"><label>Loan date</label><input name="loanDate" type="date" required value="${new Date(Date.now()+3*60*60*1000).toISOString().slice(0,10)}"><small>Date funds were or will be given.</small></div>`
+    :"";
   return `${loanPolicyAcceptanceHtml()}
     <div class="field full"><label>Member</label><select name="memberId" required data-loan-borrower><option value="">Select member</option>${memberOptionsHtml}</select></div>
     <div class="field"><label>Loan product</label><select name="productId" required>${state.products.map((p) => `<option value="${p.id}">${p.name}</option>`).join("")}</select></div>
     <div class="field"><label>Amount (UGX)</label><input name="amount" type="number" min="100000" max="25000000" step="50000" required data-loan-amount><small data-loan-amount-help>Up to UGX 25,000,000. Savings security uses 75% of the borrower's savings first.</small></div>
+    ${loanDateField}
     <div class="field"><label>Repayment term</label><select name="termMonths">${terms.map((term) => `<option value="${term}" ${term === 5 ? "selected" : ""}>${term} month${term === 1 ? "" : "s"}</option>`).join("")}</select></div>
     <div class="field"><label>Security offered</label><select name="securityType" required data-official-loan-security><option value="">Choose security</option><option value="savings">Savings</option><option value="collateral">Collateral</option></select></div>
     <div class="field full"><label>Loan purpose (optional)</label><textarea name="purpose"></textarea></div>

@@ -3269,7 +3269,7 @@ function creditsDisbursementView() {
       return `<article><div class="credits-loan-main"><span>${l.reference} - ${l.product}</span><h3>${l.member}</h3><p>${l.purpose||"Purpose not provided"} - ${l.termMonths} months</p>
         <small>Approved ${money(l.verifiedAmount||l.amount)} · Fee ${money(fee)} · Cash to send ${money(net)}</small></div>
         <div><strong>${money(net)}</strong><small>Cash to member</small></div>${status(l.status)}
-        <div class="credits-loan-actions">${l.status==="ready-disbursement"&&canCreditsDisburse()?`<button class="approve" data-credits-disburse="${l.id}">Disburse</button>`:""}<button data-loan-detail-id="${l.id}">View details</button></div></article>`;
+      <div class="credits-loan-actions">${l.status==="ready-disbursement"&&canCreditsDisburse()?`<button class="approve" data-credits-disburse="${l.id}">Disburse</button>`:""}${l.reference==="LN-EF43124C"?`<button class="danger" data-delete-loan="${l.id}">Delete and restart</button>`:""}<button data-loan-detail-id="${l.id}">View details</button></div></article>`;
     }).join("")||`<div class="exec-empty">No loans currently await disbursement.</div>`}</div>
     <section class="exec-panel exec-approval-history" style="margin-top:16px"><div class="exec-panel-head"><div><h3>Disbursement receipts</h3><p>Money actually given to members after the processing fee</p></div><button data-credits-page="credits-receipts">Open receipts &gt;</button></div>
       <div class="table-scroll"><table><thead><tr><th>Receipt / Ref</th><th>Member</th><th>Loan</th><th>Cash given</th><th>Method</th><th>Date</th></tr></thead><tbody>
@@ -3563,6 +3563,13 @@ async function creditsDisburse(id) {
         :`${method} ${money(result.netCash)} sent to ${result.destination||destination}. Ref ${result.transactionReference}.`);
     }catch(error){button.disabled=false;button.textContent="Confirm disbursement";toast(error.message);}
   };
+}
+async function deleteRitahLoan(id){
+  if(!await confirmDialog("Delete Ritah Nakyanz’s undisbursed loan application so you can start afresh? Its approval history will be recorded in the audit log."))return;
+  try{
+    await api(`/api/loans/${id}`,{method:"DELETE"});
+    await refreshCredits();render();toast("Ritah’s undisbursed loan application was deleted. You can start a new application.");
+  }catch(error){toast(error.message);}
 }
 function disbursementMethodLine(d) {
   const method=String(d?.method||"").trim();
@@ -4652,6 +4659,7 @@ function bind() {
   document.querySelectorAll("[data-credits-modal]").forEach(el=>el.addEventListener("click",()=>openCreditsModal(el.dataset.creditsModal)));
   document.querySelectorAll("[data-credit-decision]").forEach(el=>el.addEventListener("click",()=>creditsLoanDecision(el.dataset.creditsLoan,el.dataset.creditDecision)));
   document.querySelectorAll("[data-credits-disburse]").forEach(el=>el.addEventListener("click",()=>creditsDisburse(el.dataset.creditsDisburse)));
+  document.querySelectorAll("[data-delete-loan]").forEach(el=>el.addEventListener("click",()=>deleteRitahLoan(el.dataset.deleteLoan)));
   document.querySelectorAll("[data-credits-recover]").forEach(el=>el.addEventListener("click",()=>openCreditsModal("recovery",el.dataset.creditsRecover)));
   document.querySelectorAll("[data-credits-waive]").forEach(el=>el.addEventListener("click",()=>waiveCreditCharge(el.dataset.creditsWaive)));
   document.querySelectorAll("[data-credits-member]").forEach(el=>el.addEventListener("click",()=>creditsMemberDetails(el.dataset.creditsMember)));
@@ -5301,6 +5309,7 @@ function loanApplicationDetailsHtml(loan,supportingDocuments=[]) {
   const collateralConsent=loan.collateral_owner_consent===true||loan.collateral_owner_consent==="t";
   const docs=(supportingDocuments||[]).length?supportingDocuments:(loan.supporting_document_stored_name?[{originalName:loan.supporting_document_original_name||"Supporting document",url:`/api/loans/${loan.id}/supporting-document`}]:[]);
   const rows=[
+    ["Loan date",loan.loan_date?new Date(`${String(loan.loan_date).slice(0,10)}T12:00:00+03:00`).toLocaleDateString("en-GB",{timeZone:"Africa/Kampala"}):"Not recorded"],
     ["Loan product",escapeHtml(loan.product||"—")],
     ["Repayment term",`${loan.term_months||"—"} months`],
     ["Loan purpose",loan.purpose?escapeHtml(loan.purpose):"Not provided"],
@@ -5347,6 +5356,7 @@ async function openLoanDetails(referenceOrId) {
     const loan=details.loan;
     const creditsQueue=details.approvalQueues?.credits;
     const executiveQueue=details.approvalQueues?.executive;
+    const directShortcut=details.events.some(event=>event.action==="shortcut-authorized");
     closeModal();
     document.body.insertAdjacentHTML("beforeend",`<div class="modal-backdrop" id="modal-backdrop"><div class="modal loan-detail-modal"><div class="modal-head"><div><h2>${escapeHtml(loan.reference)} - ${escapeHtml(loan.product)}</h2><p>${escapeHtml(loan.member)} · ${loan.term_months} months · ${status(loan.status)}</p></div><button class="modal-close" data-close>${icons.x}</button></div>
       <div class="form">
@@ -5362,9 +5372,9 @@ async function openLoanDetails(referenceOrId) {
       <h3 class="loan-section-title">Full approval process</h3>
       <div class="workflow-timeline">${details.events.length?details.events.map(event=>`<div class="workflow-event"><i></i><div><strong>${workflowLabel(event.stage,event.action)}</strong><span>${escapeHtml(event.actor)} · ${new Date(event.createdAt).toLocaleString()}</span>${event.comment?`<p>${escapeHtml(event.comment)}</p>`:""}</div></div>`).join(""):`<p class="page-subtitle">No workflow events recorded yet.</p>`}</div>
       <h3 class="loan-section-title">Credit Committee</h3>
-      ${loanApprovalQueue({approvalProgress:creditsQueue})||`<p class="page-subtitle">Credit Committee queue not started.</p>`}
+      ${directShortcut?`<p class="page-subtitle"><strong>Approved via direct shortcut.</strong> The event above identifies the submitting staff member; individual committee votes were not recorded.</p>`:loanApprovalQueue({approvalProgress:creditsQueue})||`<p class="page-subtitle">Credit Committee queue not started.</p>`}
       <h3 class="loan-section-title">Executive Committee</h3>
-      ${loanApprovalQueue({approvalProgress:executiveQueue})||`<p class="page-subtitle">Executive Committee queue not started.</p>`}
+      ${directShortcut?`<p class="page-subtitle"><strong>Approved via direct shortcut.</strong> The event above identifies the submitting staff member; individual committee votes were not recorded.</p>`:loanApprovalQueue({approvalProgress:executiveQueue})||`<p class="page-subtitle">Executive Committee queue not started.</p>`}
       ${details.canCurrentUserDecide?.executive?`<div class="form-actions loan-decision-actions"><button type="button" class="button primary" data-exec-loan-decision="${loan.id}" data-decision="authorize">Approve loan</button><button type="button" class="button secondary" data-exec-loan-decision="${loan.id}" data-decision="return">Request information</button><button type="button" class="button secondary" data-exec-loan-decision="${loan.id}" data-decision="reject">Reject</button></div>`:""}
       ${details.canCurrentUserDecide?.credits&&["officer-review","pending","review","correction","committee-review"].includes(loan.status)?`<div class="form-actions loan-decision-actions"><button type="button" class="button primary" data-credits-loan="${loan.id}" data-credit-decision="approve">Approve (Credits)</button><button type="button" class="button secondary" data-credits-loan="${loan.id}" data-credit-decision="return">Request information</button><button type="button" class="button secondary" data-credits-loan="${loan.id}" data-credit-decision="reject">Reject</button></div>`:""}
       ${details.disbursement?`<h3 class="loan-section-title">Disbursement</h3><div class="notice ${details.disbursement.status==="disbursed"?"":"warning"}">${icons.wallet}<div><strong>${money(details.disbursement.amount)} · ${escapeHtml(details.disbursement.status)}</strong><p>${escapeHtml(disbursementMethodLine(details.disbursement))}${details.disbursement.transactionReference?` · ${escapeHtml(details.disbursement.transactionReference)}`:""}</p>${details.disbursement.status==="disbursed"?`<p>Processing fee ${money(loan.processing_fee||0)} · ${escapeHtml(disbursementNetLabel(details.disbursement.method))} ${money(Math.max(0,Number(details.disbursement.amount||loan.amount||0)-Number(loan.processing_fee||0)))}</p>`:`<p>Credits Officer must choose Cash, Mobile Money, or Bank transfer before paying the member.</p>`}</div></div>`:""}
@@ -5399,7 +5409,7 @@ async function openLoanDetails(referenceOrId) {
 }
 function workflowLabel(stage,action) {
   const labels={"application":"Application submitted","guarantor-consent":"Guarantor response","officer-review":"Loans officer review","committee-review":"Credit committee decision","executive-authorization":"Executive authorization","disbursement":"Funds disbursed"};
-  const actions={"advisory-reject":"advisory rejection (loan continues)","reject":"rejection","approve":"approval","return":"returned for information","submitted":"submitted","accepted":"accepted","rejected":"rejected"};
+  const actions={"advisory-reject":"advisory rejection (loan continues)","reject":"rejection","approve":"approval","return":"returned for information","submitted":"submitted","accepted":"accepted","rejected":"rejected","shortcut-authorized":"approved via direct disbursement shortcut (individual committee votes not recorded)"};
   return `${labels[stage]||stage.replaceAll("-"," ")} - ${actions[action]||action}`;
 }
 
