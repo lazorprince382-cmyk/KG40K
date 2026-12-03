@@ -3647,9 +3647,18 @@ async function applyLoanRepayment(client,loanId,amount,options={}){
   const newBalance=Math.max(0,Number(loan.balance)-principalApplied);
   const unpaidCharges=Number((await client.query(`SELECT COALESCE(SUM(amount-paid_amount),0)::float AS total FROM loan_charges
     WHERE loan_id=$1 AND status IN ('outstanding','partial') AND charge_type<>'Processing fee'`,[loan.id])).rows[0].total||0);
-  const completed=newBalance<0.005&&unpaidCharges<0.005;
+  const scheduleRemainder=(await client.query(`SELECT
+    COALESCE(SUM(GREATEST(principal-COALESCE(principal_paid,0)-COALESCE(principal_waived,0),0)),0)::float AS principal,
+    COALESCE(SUM(GREATEST(interest-COALESCE(interest_paid,0)-COALESCE(interest_waived,0),0)),0)::float AS interest
+    FROM loan_repayment_schedule WHERE loan_id=$1`,[loan.id])).rows[0];
+  const remainingScheduledPrincipal=Number(scheduleRemainder?.principal||0);
+  const remainingScheduledInterest=Number(scheduleRemainder?.interest||0);
+  const completed=newBalance<0.005&&remainingScheduledPrincipal<=0.01&&remainingScheduledInterest<=1&&unpaidCharges<0.005;
   if(completed){
-    await client.query(`UPDATE loan_repayment_schedule SET interest_paid=interest,principal_paid=principal,paid_amount=total_due,status='paid',paid_at=COALESCE(paid_at,NOW())
+    await client.query(`UPDATE loan_repayment_schedule SET
+      principal_waived=principal_waived+GREATEST(0,principal-principal_paid-principal_waived),
+      interest_waived=interest_waived+GREATEST(0,interest-interest_paid-interest_waived),
+      status='paid',paid_at=COALESCE(paid_at,NOW())
       WHERE loan_id=$1 AND status<>'paid'`,[loan.id]);
   }else if(principalApplied>0&&schedules.length>1){
     const future=schedules.slice(1);

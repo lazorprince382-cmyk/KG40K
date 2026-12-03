@@ -3211,7 +3211,7 @@ function creditsActiveLoansView() {
         <div class="credits-row-progress"><div><span>Repayment progress</span><strong>${p.progressPct}%</strong></div><i><u style="width:${p.progressPct}%"></u></i>
           <small>Paid ${money(p.totalPaid)} of ${money(p.totalDue)} · Fee ${money(fee)} · Next ${money(l.nextPaymentAmount||0)}${l.nextDueDate?` on ${new Date(l.nextDueDate).toLocaleDateString()}`:""} (principal + interest + penalty)</small></div>
         ${loanPenaltyBanner(l)}
-        <div class="credits-loan-actions"><button data-credits-member="${l.memberId}">${icons.users} Member</button><button data-loan-detail-id="${l.id}">View details</button>${b.total>0&&b.total<=1&&b.principal<=0.01&&b.penalty<=0.01&&state.credits?.access?.canEdit?`<button class="approve" data-complete-rounding="${l.id}">Complete loan</button>`:""}${!isExecutiveReadOnly()&&state.credits?.access?.canEdit?`<button class="approve" data-credits-modal="repayment">Record repayment</button>`:""}</div>
+        <div class="credits-loan-actions"><button data-credits-member="${l.memberId}">${icons.users} Member</button><button data-loan-detail-id="${l.id}">View details</button>${b.total<=1&&b.principal<=0.01&&b.penalty<=0.01&&state.credits?.access?.canEdit?`<button class="approve" data-complete-rounding="${l.id}">Complete loan</button>`:""}${!isExecutiveReadOnly()&&state.credits?.access?.canEdit?`<button class="approve" data-credits-modal="repayment">Record repayment</button>`:""}</div>
       </article>`;
     }).join("")||`<div class="exec-empty">No active loans.</div>`}</div>`;
 }
