@@ -3239,7 +3239,7 @@ function creditsLoanRow(l,actions=false) {
   const pendingCount=(l.pendingReviewers||l.approvalProgress?.pendingReviewers||[]).length;
   const nextLine=inCreditsReview?(pendingCount?`${pendingCount} Credit Committee vote${pendingCount===1?"":"s"} still needed · any remaining member may decide`:`Credit Committee complete`):(l.status==="executive-authorization"?"Awaiting Executive Committee":"");
   const repayment=active?`<div class="credits-row-progress"><div><span>Repayment progress</span><strong>${p.progressPct}%</strong></div><i><u style="width:${p.progressPct}%"></u></i><small>${money(p.totalPaid)} of ${money(p.totalDue)} · Next ${money(l.nextPaymentAmount||0)}</small></div>`:"";
-  const officerActions=canDecide?`<button class="approve" data-credits-loan="${l.id}" data-credit-decision="approve">Approve</button><button class="return" data-credits-loan="${l.id}" data-credit-decision="return">Request information</button><button class="reject" data-credits-loan="${l.id}" data-credit-decision="reject">Reject</button>`:"";
+  const officerActions=`${canDecide?`<button class="approve" data-credits-loan="${l.id}" data-credit-decision="approve">Approve</button><button class="return" data-credits-loan="${l.id}" data-credit-decision="return">Request information</button><button class="reject" data-credits-loan="${l.id}" data-credit-decision="reject">Reject</button>`:""}${actions&&(state.permissions||[]).includes("loan:manage")&&["pending","review","pending-guarantors","officer-review","committee-review","correction","executive-authorization"].includes(l.status)?`<button class="approve" data-loan-fast-track="${l.id}">Approve for disbursement</button>`:""}`;
   return `<article class="credits-loan-card">
     <div class="credits-loan-main">
       <span>${escapeHtml(l.reference)} · ${escapeHtml(l.product)}</span>
@@ -3478,6 +3478,14 @@ async function creditsLoanDecision(id,decision) {
     if(comment===null||!comment.trim())return;
   }
   try{const result=await api(`/api/loans/${id}/decision`,{method:"POST",body:JSON.stringify({decision,comment})});await refreshCredits();render();toast(decision==="approve"?"Your Credits approval was recorded.":decision==="reject"?(result.advisoryReject?"Rejection reason recorded. The loan continues — only Tabula can finally reject.":"Loan rejected."):"Loan decision recorded.");}catch(error){toast(error.message);}
+}
+async function approveLoanForDisbursement(id){
+  const loan=(state.credits?.loans||[]).find(row=>String(row.id)===String(id));
+  if(!await confirmDialog(`Approve ${loan?.reference||"this loan"} for disbursement now? This records the remaining officer, committee, Executive and guarantor approval stages as bypassed by Credits staff.`))return;
+  try{
+    const result=await api(`/api/loans/${id}/approve-for-disbursement`,{method:"POST",body:"{}"});
+    await refreshCredits();render();toast(`${result.reference} is approved and ready for disbursement.`);
+  }catch(error){toast(error.message);}
 }
 async function creditsDisburse(id) {
   const loan=state.credits.loans.find(l=>String(l.id)===String(id));if(!loan)return;
@@ -4668,6 +4676,7 @@ function bind() {
   }));
   document.querySelectorAll("[data-credits-modal]").forEach(el=>el.addEventListener("click",()=>openCreditsModal(el.dataset.creditsModal)));
   document.querySelectorAll("[data-credit-decision]").forEach(el=>el.addEventListener("click",()=>creditsLoanDecision(el.dataset.creditsLoan,el.dataset.creditDecision)));
+  document.querySelectorAll("[data-loan-fast-track]").forEach(el=>el.addEventListener("click",()=>approveLoanForDisbursement(el.dataset.loanFastTrack)));
   document.querySelectorAll("[data-credits-disburse]").forEach(el=>el.addEventListener("click",()=>creditsDisburse(el.dataset.creditsDisburse)));
   document.querySelectorAll("[data-complete-rounding]").forEach(el=>el.addEventListener("click",()=>completeRoundingLoan(el.dataset.completeRounding)));
   document.querySelectorAll("[data-delete-loan]").forEach(el=>el.addEventListener("click",()=>deleteRitahLoan(el.dataset.deleteLoan)));

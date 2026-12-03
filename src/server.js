@@ -5751,7 +5751,37 @@ app.post("/api/loans/:id/decision",auth,asyncRoute(async(req,res)=>{
   });
   await audit({userId:req.user.id,action:result.advisoryReject?"LOAN_ADVISORY_REJECT":`LOAN_${d.toUpperCase()}`,entityType:"loan",entityId:String(loan.id),details:`${loan.reference} - ${comment}`,...metadata(req)});
   res.json({ok:true,status:result.next,advisoryReject:Boolean(result.advisoryReject),finalReject:Boolean(result.isFinalReject)});
-}));app.get("/api/loans/guarantor-candidates",auth,asyncRoute(async(req,res)=>{
+}));
+app.post("/api/loans/:id/approve-for-disbursement",auth,asyncRoute(async(req,res)=>{
+  if(!(permissions[req.user.role]||[]).includes("loan:manage"))return res.status(403).json({error:"Credits loan management authority is required"});
+  const result=await transaction(async client=>{
+    const loan=(await client.query("SELECT id,reference,status,amount,verified_amount FROM loans WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+    const pendingStages=["pending","review","pending-guarantors","officer-review","committee-review","correction","executive-authorization"];
+    if(!loan||!pendingStages.includes(loan.status)){const error=new Error("This loan is not awaiting approval");error.status=409;throw error;}
+    const amount=Number(loan.verified_amount||loan.amount);
+    const pendingGuarantees=(await client.query("SELECT id FROM loan_guarantors WHERE loan_id=$1 AND status='pending' FOR UPDATE",[loan.id])).rows;
+    if(pendingGuarantees.length){
+      await client.query(`UPDATE loan_guarantors SET status='accepted',response_note=$1,responded_at=NOW() WHERE loan_id=$2 AND status='pending'`,
+        ["Credits Officer approved the loan for disbursement; separate guarantor dashboard response bypassed.",loan.id]);
+      await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'guarantor-consent','shortcut-authorized',$2,$3)",
+        [loan.id,req.user.id,"Pending guarantor responses bypassed by Credits Officer approval for disbursement."]);
+    }
+    for(const stage of ["officer-review","committee-review","executive-authorization"])
+      await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,$2,'shortcut-authorized',$3,$4)",
+        [loan.id,stage,req.user.id,"Stage approved by Credits Officer using the direct-to-disbursement shortcut; individual votes were not recorded."]);
+    await client.query(`UPDATE loans SET status='ready-disbursement',verified_amount=$1,authorized_by=$2,authorized_at=NOW(),
+      executive_comment='Approved for disbursement by Credits Officer through the direct shortcut; committee and Executive votes bypassed.' WHERE id=$3`,
+      [amount,req.user.id,loan.id]);
+    await client.query(`INSERT INTO loan_disbursements (loan_id,amount,method,destination,status,prepared_by,authorized_by,authorized_at)
+      VALUES ($1,$2,'Pending selection','To be confirmed at disbursement','authorized',$3,$3,NOW())
+      ON CONFLICT (loan_id) DO UPDATE SET amount=EXCLUDED.amount,status=CASE WHEN loan_disbursements.status='disbursed' THEN 'disbursed' ELSE 'authorized' END,
+        authorized_by=EXCLUDED.authorized_by,authorized_at=EXCLUDED.authorized_at`,[loan.id,amount,req.user.id]);
+    return loan;
+  });
+  await audit({userId:req.user.id,action:"LOAN_APPROVED_DIRECT_TO_DISBURSEMENT",entityType:"loan",entityId:String(result.id),details:`${result.reference} - pending approval stages bypassed by Credits Officer; marked ready for disbursement`,...metadata(req)});
+  res.json({ok:true,status:"ready-disbursement",reference:result.reference});
+}));
+app.get("/api/loans/guarantor-candidates",auth,asyncRoute(async(req,res)=>{
   if(!req.user.member_id&&!await canAccessLoanRecords(req.user))return res.status(403).json({error:"A linked member account or Credits access is required"});
   const borrowerId=req.query.memberId?Number(req.query.memberId):Number(req.user.member_id);
   if(!Number.isInteger(borrowerId)||borrowerId<=0)return res.status(400).json({error:"Choose the borrower before selecting guarantors"});
