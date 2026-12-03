@@ -269,6 +269,30 @@ function validateOfficialLoan(form, payload) {
   }
 }
 
+function sendLoanApplication(payload,button){
+  return new Promise((resolve,reject)=>{
+    const request=new XMLHttpRequest();
+    request.open("POST","/api/loans",true);
+    request.withCredentials=true;
+    request.timeout=120000;
+    request.upload.onprogress=event=>{
+      if(event.lengthComputable){
+        const percent=Math.min(100,Math.round(event.loaded/event.total*100));
+        button.textContent=percent<100?`Uploading evidence ${percent}%...`:"Processing application...";
+      }else button.textContent="Uploading evidence...";
+    };
+    request.onload=()=>{
+      let result={};
+      try{result=JSON.parse(request.responseText||"{}");}catch{result={error:"The server returned an unreadable response."};}
+      if(request.status>=200&&request.status<300)resolve(result);
+      else reject(new Error(result.error||`Loan application failed (${request.status}).`));
+    };
+    request.onerror=()=>reject(new Error("Connection interrupted while submitting. Check your connection before retrying."));
+    request.ontimeout=()=>reject(new Error("Submission is taking too long. Check the loan applications list before retrying to avoid a duplicate."));
+    request.send(payload);
+  });
+}
+
 const originalCreditsModal = openCreditsModal;
 openCreditsModal = async function (type, context = "") {
   if (type !== "loan") return originalCreditsModal(type, context);
@@ -298,7 +322,7 @@ submitCreditsForm = async function (event) {
   button.disabled = true;
   button.textContent = "Submitting...";
   try {
-    const result = await api("/api/loans", { method: "POST", body: payload });
+    const result = await sendLoanApplication(payload,button);
     closeModal();
     await refreshCredits();
     render();
@@ -338,7 +362,7 @@ submitForm = async function (event) {
   button.disabled = true;
   button.textContent = "Submitting...";
   try {
-    const result = await api("/api/loans", { method: "POST", body: payload });
+    const result = await sendLoanApplication(payload,button);
     closeModal();
     await refreshData();
     render();
