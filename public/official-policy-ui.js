@@ -190,6 +190,7 @@ window.loanPolicyAcceptanceHtml = loanPolicyAcceptanceHtml;
 window.bindLoanPolicyAcceptance = bindLoanPolicyAcceptance;
 function officialLoanPolicyFields(memberOptionsHtml) {
   const terms = Array.from({ length: 10 }, (_, index) => index + 1);
+  const staffCanConfirmGuarantors=(state.permissions||[]).includes("loan:manage");
   const loanDateField=(state.permissions||[]).includes("loan:manage")
     ?`<div class="field"><label>Loan date</label><input name="loanDate" type="date" required value="${new Date(Date.now()+3*60*60*1000).toISOString().slice(0,10)}"><small>Date funds were or will be given.</small></div>`
     :"";
@@ -205,7 +206,7 @@ function officialLoanPolicyFields(memberOptionsHtml) {
       <div class="loan-security-summary" data-loan-security-summary aria-live="polite"></div>
       <label>Choose guarantors</label>
       <div class="group-member-picker" data-guarantor-picker>${(state.guarantorCandidates || []).map(guarantorOptionHtml).join("") || `<div class="empty-state">No eligible guarantor accounts.</div>`}</div>
-      <small>Select enough guarantors so 75% of their savings covers what the borrower's 75% does not. Call them to accept from their dashboards.</small>
+      <small>Select enough guarantors so 75% of their savings covers what the borrower's 75% does not. ${staffCanConfirmGuarantors?"Credits staff selection records guarantor confirmation with the application; no separate dashboard response is needed.":"Call the selected guarantors to accept from their dashboards."}</small>
     </div>
     <div class="field full" data-official-collateral hidden><div class="form-grid"><div class="field full"><label>Collateral description</label><textarea name="collateralDescription"></textarea></div><div class="field"><label>Collateral value (UGX)</label><input name="collateralValue" type="number" min="0"></div><div class="field"><label>Collateral owner</label><input name="collateralOwner"></div><div class="field"><label>Collateral owner phone number</label><input name="collateralOwnerPhone" type="tel"></div><label class="field full check-field"><input name="collateralOwnerConsent" type="checkbox" value="accepted"> Owner consent is confirmed.</label></div></div>
     <div class="field full"><label>Supporting evidence</label><input name="supportingDocument" type="file" multiple accept="image/jpeg,image/png,image/webp,application/pdf,.doc,.docx"><small>Attach one or more files — land title, owner photo annex, vehicle logbook, collateral evidence, quotation, etc.</small></div>
@@ -269,21 +270,45 @@ function validateOfficialLoan(form, payload) {
   }
 }
 
+async function stageLoanEvidence(payload){
+  const files=payload.getAll("supportingDocument").filter(file=>file instanceof File&&file.size>0);
+  if(!files.length)return;
+  const chunkSize=768*1024,tasks=[],uploadIds=[];
+  for(const file of files){
+    const uploadId=`${Date.now().toString(16)}${Math.random().toString(16).slice(2,22)}`.slice(0,40);
+    uploadIds.push(uploadId);
+    const total=Math.ceil(file.size/chunkSize);
+    if(total>150)throw new Error(`${file.name} is too large. Maximum size is 100 MB.`);
+    for(let index=0;index<total;index++)tasks.push({file,uploadId,index,total});
+  }
+  let next=0;
+  const worker=async()=>{
+    while(next<tasks.length){
+      const task=tasks[next++],chunk=task.file.slice(task.index*chunkSize,Math.min(task.file.size,(task.index+1)*chunkSize));
+      const body=new FormData();
+      body.append("uploadId",task.uploadId);body.append("index",String(task.index));body.append("total",String(task.total));
+      body.append("originalName",task.file.name);body.append("mimeType",task.file.type||"application/octet-stream");
+      body.append("file",chunk,task.file.name);
+      await api("/api/loans/evidence-chunks",{method:"POST",body,timeoutMs:120000});
+    }
+  };
+  await Promise.all(Array.from({length:Math.min(3,tasks.length)},worker));
+  payload.delete("supportingDocument");
+  payload.append("evidenceUploadIds",JSON.stringify(uploadIds));
+}
+
 function sendLoanApplication(payload,button){
   return new Promise((resolve,reject)=>{
     const request=new XMLHttpRequest();
     request.open("POST","/api/loans",true);
     request.withCredentials=true;
     request.timeout=120000;
-    request.upload.onprogress=event=>{
-      if(event.lengthComputable){
-        const percent=Math.min(100,Math.round(event.loaded/event.total*100));
-        button.textContent=percent<100?`Uploading evidence ${percent}%...`:"Processing application...";
-      }else button.textContent="Uploading evidence...";
-    };
     request.onload=()=>{
       let result={};
-      try{result=JSON.parse(request.responseText||"{}");}catch{result={error:"The server returned an unreadable response."};}
+      try{result=JSON.parse(request.responseText||"{}");}catch{
+        const statusHint=request.status===413?"The attached evidence is too large for this connection. Choose a smaller file and try again.":`The server could not finish the upload (HTTP ${request.status||"unknown"}). Check your connection and try again.`;
+        result={error:statusHint};
+      }
       if(request.status>=200&&request.status<300)resolve(result);
       else reject(new Error(result.error||`Loan application failed (${request.status}).`));
     };
@@ -322,6 +347,7 @@ submitCreditsForm = async function (event) {
   button.disabled = true;
   button.textContent = "Submitting...";
   try {
+    await stageLoanEvidence(payload);
     const result = await sendLoanApplication(payload,button);
     closeModal();
     await refreshCredits();
@@ -362,6 +388,7 @@ submitForm = async function (event) {
   button.disabled = true;
   button.textContent = "Submitting...";
   try {
+    await stageLoanEvidence(payload);
     const result = await sendLoanApplication(payload,button);
     closeModal();
     await refreshData();

@@ -911,6 +911,14 @@ const upload=multer({
   limits:{fileSize:UPLOAD_MAX_BYTES,files:10},
   fileFilter:(req,file,cb)=>cb(null,true)
 });
+const loanEvidenceChunkRoot=path.join(uploadsDir,".loan-evidence-chunks");
+const loanEvidenceChunkSessions=new Map();
+const LOAN_EVIDENCE_CHUNK_BYTES=768*1024;
+function clearLoanEvidenceChunkSession(uploadId){
+  const session=loanEvidenceChunkSessions.get(uploadId);
+  loanEvidenceChunkSessions.delete(uploadId);
+  if(session?.dir)fs.rm(session.dir,{recursive:true,force:true},()=>{});
+}
 const typingPresence=new Map();
 
 app.disable("x-powered-by");
@@ -5413,6 +5421,38 @@ app.get("/api/loans/policy/content",auth,asyncRoute(async(req,res)=>{
   res.set("X-Document-Mime-Type",mime);
   res.type("application/octet-stream").send(content);
 }));
+app.post("/api/loans/evidence-chunks",auth,upload.single("file"),asyncRoute(async(req,res)=>{
+  const permitted=Boolean(req.user.member_id)||(permissions[req.user.role]||[]).some(permission=>["loan:create","loan:manage"].includes(permission));
+  if(!permitted){if(req.file)fs.unlink(req.file.path,()=>{});return res.status(403).json({error:"Loan application authority is required"});}
+  if(!req.file)return res.status(400).json({error:"Choose an evidence file chunk"});
+  const uploadId=String(req.body.uploadId||"").replace(/[^a-f0-9]/gi,"").slice(0,48);
+  const index=Number(req.body.index),total=Number(req.body.total),originalName=path.basename(String(req.body.originalName||"evidence.bin"));
+  if(!uploadId||!Number.isInteger(index)||!Number.isInteger(total)||total<1||total>150||index<0||index>=total||req.file.size>LOAN_EVIDENCE_CHUNK_BYTES){
+    fs.unlink(req.file.path,()=>{});return res.status(400).json({error:"Invalid evidence upload chunk"});
+  }
+  let session=loanEvidenceChunkSessions.get(uploadId);
+  if(!session){
+    const dir=path.join(loanEvidenceChunkRoot,`${req.user.id}-${uploadId}`);
+    await fs.promises.mkdir(dir,{recursive:true});
+    session={userId:Number(req.user.id),dir,total,received:new Set(),bytes:0,originalName,mimeType:String(req.body.mimeType||req.file.mimetype||""),expiresAt:Date.now()+60*60*1000};
+    loanEvidenceChunkSessions.set(uploadId,session);
+  }
+  if(session.userId!==Number(req.user.id)||session.total!==total||session.bytes+req.file.size>UPLOAD_MAX_BYTES){
+    fs.unlink(req.file.path,()=>{});return res.status(409).json({error:"Evidence upload chunk does not match its upload session"});
+  }
+  if(session.received.has(index)){
+    const existing=path.join(session.dir,`${index}.part`);
+    const sameSize=fs.existsSync(existing)&&fs.statSync(existing).size===req.file.size;
+    fs.unlink(req.file.path,()=>{});
+    if(sameSize){session.expiresAt=Date.now()+60*60*1000;return res.json({ok:true,received:session.received.size,total:session.total});}
+    return res.status(409).json({error:"Evidence upload chunk conflicts with one already received"});
+  }
+  await fs.promises.rename(req.file.path,path.join(session.dir,`${index}.part`));
+  session.received.add(index);session.bytes+=req.file.size;session.expiresAt=Date.now()+60*60*1000;
+  session.originalName=originalName;session.mimeType=String(req.body.mimeType||session.mimeType);
+  res.json({ok:true,received:session.received.size,total:session.total});
+}));
+
 app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=>{
   if(req.user.member_id||(permissions[req.user.role]||[]).some(permission=>["loan:create","loan:manage"].includes(permission)))return next();
   return res.status(403).json({error:"A linked member account or Credits loan authority is required"});
@@ -5430,6 +5470,25 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   const customProductName=String(b.customProductName||"").trim().slice(0,120);
   if(/^other loan$/i.test(product.name)&&!customProductName)return res.status(400).json({error:"Type the loan product name when selecting Other Loan"});
   const supportingFiles=[...(Array.isArray(req.files)?req.files:[]),req.file].filter(Boolean);
+  let evidenceUploadIds=[];
+  try{const parsed=JSON.parse(String(b.evidenceUploadIds||"[]"));if(Array.isArray(parsed))evidenceUploadIds=[...new Set(parsed.map(id=>String(id).replace(/[^a-f0-9]/gi,"").slice(0,48)).filter(Boolean))];}
+  catch{return res.status(400).json({error:"Invalid staged evidence reference"});}
+  for(const uploadId of evidenceUploadIds){
+    const session=loanEvidenceChunkSessions.get(uploadId);
+    if(!session||session.userId!==Number(req.user.id)||session.expiresAt<Date.now()||session.received.size!==session.total)
+      return res.status(400).json({error:"Supporting evidence upload is incomplete or expired. Choose the files and try again."});
+    const storedName=`${Date.now()}-${crypto.randomBytes(12).toString("hex")}${path.extname(session.originalName).toLowerCase().slice(0,20)||".bin"}`;
+    const filePath=path.join(uploadsDir,storedName);
+    try{
+      for(let index=0;index<session.total;index++){
+        const part=path.join(session.dir,`${index}.part`);
+        if(!session.received.has(index)||!fs.existsSync(part))throw new Error("An evidence upload chunk is missing");
+        await fs.promises.appendFile(filePath,await fs.promises.readFile(part));
+      }
+    }catch(error){try{fs.unlinkSync(filePath);}catch(_){/* ignore */}return res.status(400).json({error:error.message||"Could not assemble supporting evidence"});}
+    supportingFiles.push({fieldname:"supportingDocument",originalname:session.originalName,encoding:"7bit",mimetype:session.mimeType||mimeFromFilename(session.originalName),destination:uploadsDir,filename:storedName,path:filePath,size:fs.statSync(filePath).size});
+    clearLoanEvidenceChunkSession(uploadId);
+  }
   for(const file of supportingFiles)await maybeConvertUploadToPdf(file);
   const primaryDoc=supportingFiles[0]||null;
   const processingFeeRate=Number(product.processing_fee_rate||2);
@@ -5503,7 +5562,8 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   const pledges=allocateGuarantorPledges(remainingToCover, guarantors);
   const storedSecurityType=savingsSecurity?"savings_and_shares":securityType;
   const directRitahShortcut=canManageLoans&&pledges.length===0&&/^ritah\s+nakyanz/i.test(String(member.full_name||""));
-  const ref=reference("LN"),initialStatus=directRitahShortcut?"ready-disbursement":savingsSecurity&&pledges.length?"pending-guarantors":"officer-review";
+  const staffGuarantorShortcut=canManageLoans&&pledges.length>0;
+  const ref=reference("LN"),initialStatus=directRitahShortcut?"ready-disbursement":savingsSecurity&&pledges.length&&!staffGuarantorShortcut?"pending-guarantors":"officer-review";
   const eligibilityNote=savingsSecurity
     ?(remainingToCover>0
       ?`Savings security at ${SECURITY_RATE*100}%: borrower covers UGX ${borrowerCover.toLocaleString()}; guarantors cover UGX ${remainingToCover.toLocaleString()}`
@@ -5526,19 +5586,27 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
         [created.id,file.filename,file.originalname||file.filename,file.mimetype||null,i+1]
       );
     }
-    for(const guarantor of pledges){await client.query("INSERT INTO loan_guarantors (loan_id,member_id,guaranteed_amount) VALUES ($1,$2,$3)",[created.id,guarantor.id,guarantor.pledge]);await client.query("INSERT INTO notifications (user_id,title,message) VALUES ($1,'Loan guarantee request',$2)",[guarantor.user_id,`${member.full_name} asked you to guarantee loan ${ref} for UGX ${guarantor.pledge.toLocaleString()} (75% of your savings capacity).`]);}
+    for(const guarantor of pledges){
+      if(staffGuarantorShortcut){
+        await client.query("INSERT INTO loan_guarantors (loan_id,member_id,guaranteed_amount,status,response_note,responded_at) VALUES ($1,$2,$3,'accepted',$4,NOW())",
+          [created.id,guarantor.id,guarantor.pledge,"Selected and confirmed by Credits Officer at application; member response workflow bypassed."]);
+      }else{
+        await client.query("INSERT INTO loan_guarantors (loan_id,member_id,guaranteed_amount) VALUES ($1,$2,$3)",[created.id,guarantor.id,guarantor.pledge]);
+        await client.query("INSERT INTO notifications (user_id,title,message) VALUES ($1,'Loan guarantee request',$2)",[guarantor.user_id,`${member.full_name} asked you to guarantee loan ${ref} for UGX ${guarantor.pledge.toLocaleString()} (75% of your savings capacity).`]);
+      }
+    }
     const nextNote=collateralSecurity
       ?`Collateral offered by ${collateralOwner}; Credit Committee appraisal required`
       :(pledges.length
         ?`Savings security: borrower 75% = UGX ${borrowerCover.toLocaleString()}; ${pledges.length} guarantor(s) for remaining UGX ${remainingToCover.toLocaleString()}. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`
         :`Savings security: borrower 75% fully covers UGX ${borrowerCover.toLocaleString()} — no guarantors required. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`);
-    await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'application','submitted',$2,$3)",[created.id,req.user.id,nextNote]);
+    await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'application','submitted',$2,$3)",[created.id,req.user.id,staffGuarantorShortcut?`${nextNote} Selected guarantor(s) recorded as accepted by Credits Officer; separate member response bypassed.`:nextNote]);
     if(directRitahShortcut)for(const stage of ["committee-review","executive-authorization"])
       await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,$2,'shortcut-authorized',$3,$4)",
         [created.id,stage,req.user.id,"Stage approved through the requested direct-disbursement shortcut by the submitting staff member; individual committee votes were not recorded."]);
     return created;
   });
-  await audit({userId:req.user.id,action:directRitahShortcut?"RITAH_DIRECT_LOAN_SHORTCUT":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directRitahShortcut?" - committee and Executive stages bypassed for direct disbursement":""}`,...metadata(req)});
+  await audit({userId:req.user.id,action:directRitahShortcut?"RITAH_DIRECT_LOAN_SHORTCUT":staffGuarantorShortcut?"LOAN_APPLIED_GUARANTOR_CONFIRMED_BY_CREDITS":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directRitahShortcut?" - committee and Executive stages bypassed for direct disbursement":staffGuarantorShortcut?" - selected guarantors recorded accepted by Credits Officer":""}`,...metadata(req)});
   res.status(201).json({id:row.id,reference:ref,status:initialStatus,maximumEligible:policyMaximum,processingFee,borrowerCover,remainingToCover,guarantorsRequired:pledges.length,supportingDocuments:supportingFiles.length});
 }));
 app.post("/api/loans/:id/complete-rounding",auth,asyncRoute(async(req,res)=>{
