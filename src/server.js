@@ -5535,7 +5535,7 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
 app.post("/api/loans/:id/complete-rounding",auth,asyncRoute(async(req,res)=>{
   if(!await departmentPermission(req.user,"credits","edit"))return res.status(403).json({error:"Credits editing authority is required"});
   const result=await transaction(async client=>{
-    const loan=(await client.query("SELECT id,reference,status,balance FROM loans WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
+    const loan=(await client.query("SELECT id,reference,status FROM loans WHERE id=$1 FOR UPDATE",[req.params.id])).rows[0];
     if(!loan||!["active","overdue"].includes(loan.status)){const error=new Error("Only an active loan can be completed");error.status=409;throw error;}
     const totals=(await client.query(`SELECT
       COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=$1),0)::float AS principal,
@@ -5543,7 +5543,7 @@ app.post("/api/loans/:id/complete-rounding",auth,asyncRoute(async(req,res)=>{
       COALESCE((SELECT SUM(GREATEST(c.amount-COALESCE(c.paid_amount,0),0)) FROM loan_charges c WHERE c.loan_id=$1 AND c.status IN ('outstanding','partial') AND c.charge_type<>'Processing fee'),0)::float AS charges,
       EXISTS(SELECT 1 FROM transactions t WHERE t.loan_id=$1 AND t.type='Loan repayment' AND t.status IN ('pending','pending_finance_review')) AS pending_repayment`,[loan.id])).rows[0];
     const principal=Math.max(0,Number(totals.principal||0)),interest=Math.max(0,Number(totals.interest||0)),charges=Math.max(0,Number(totals.charges||0));
-    if(Number(loan.balance)>1||principal>0.01||interest+charges>1||charges>0.01||totals.pending_repayment){
+    if(principal>0.01||interest+charges>1||charges>0.01||totals.pending_repayment){
       const error=new Error("This loan still has more than UGX 1 outstanding, unpaid charges, or a pending repayment");error.status=409;throw error;
     }
     const waived=roundMoney(principal+interest);
