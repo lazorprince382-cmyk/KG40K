@@ -5562,9 +5562,9 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   }
   const pledges=allocateGuarantorPledges(remainingToCover, guarantors);
   const storedSecurityType=savingsSecurity?"savings_and_shares":securityType;
-  const directRitahShortcut=canManageLoans&&pledges.length===0&&/^ritah\s+nakyanz/i.test(String(member.full_name||""));
+  const directStaffShortcut=canManageLoans;
   const staffGuarantorShortcut=canManageLoans&&pledges.length>0;
-  const ref=reference("LN"),initialStatus=directRitahShortcut?"ready-disbursement":savingsSecurity&&pledges.length&&!staffGuarantorShortcut?"pending-guarantors":"officer-review";
+  const ref=reference("LN"),initialStatus=directStaffShortcut?"ready-disbursement":savingsSecurity&&pledges.length?"pending-guarantors":"officer-review";
   const eligibilityNote=savingsSecurity
     ?(remainingToCover>0
       ?`Savings security at ${SECURITY_RATE*100}%: borrower covers UGX ${borrowerCover.toLocaleString()}; guarantors cover UGX ${remainingToCover.toLocaleString()}`
@@ -5573,9 +5573,9 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   const row=await transaction(async client=>{
     const created=(await client.query(`INSERT INTO loans (reference,member_id,product_id,amount,balance,term_months,purpose,status,savings_at_application,existing_loan_balance,eligibility_result,security_type,collateral_description,collateral_value,collateral_owner,collateral_owner_phone,collateral_owner_consent,borrower_declaration_accepted,overdue_declaration_accepted,supporting_document_stored_name,supporting_document_original_name,supporting_document_mime_type,processing_fee,custom_product_name,policy_reference) VALUES ($1,$2,$3,$4,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,true,true,$17,$18,$19,$20,$21,$22) RETURNING id`,[ref,memberId,b.productId,amount,term,String(b.purpose||"").trim(),initialStatus,member.savings_balance,existing.balance,eligibilityNote,storedSecurityType,collateralSecurity?collateralDescription:null,collateralSecurity?collateralValue:null,collateralSecurity?collateralOwner:null,collateralSecurity?collateralOwnerPhone:null,collateralSecurity?collateralConsent:false,primaryDoc?.filename||null,primaryDoc?.originalname||null,primaryDoc?.mimetype||null,processingFee,customProductName||null,product.policy_reference||"AGM-2025-LOAN-RESOLUTION"])).rows[0];
     await client.query("UPDATE loans SET loan_date=$1::date WHERE id=$2",[loanDate,created.id]);
-    if(directRitahShortcut){
+    if(directStaffShortcut){
       await client.query("UPDATE loans SET verified_amount=amount,authorized_by=$1,authorized_at=NOW(),executive_comment=$2 WHERE id=$3",
-        [req.user.id,"One-time direct-disbursement shortcut requested for Ritah Nakyanz; committee and Executive reviews are marked as bypassed.",created.id]);
+        [req.user.id,"Direct-disbursement shortcut applied by Credits staff; officer, Credit Committee and Executive votes were bypassed at application.",created.id]);
       await client.query(`INSERT INTO loan_disbursements (loan_id,amount,method,destination,status,prepared_by,authorized_by,authorized_at)
         VALUES ($1,$2,'Pending selection','To be confirmed at disbursement','authorized',$3,$3,NOW())`,[created.id,amount,req.user.id]);
     }
@@ -5602,12 +5602,12 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
         ?`Savings security: borrower 75% = UGX ${borrowerCover.toLocaleString()}; ${pledges.length} guarantor(s) for remaining UGX ${remainingToCover.toLocaleString()}. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`
         :`Savings security: borrower 75% fully covers UGX ${borrowerCover.toLocaleString()} — no guarantors required. Processing fee ${processingFee.toLocaleString()} (2%) deducted at disbursement.`);
     await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,'application','submitted',$2,$3)",[created.id,req.user.id,staffGuarantorShortcut?`${nextNote} Selected guarantor(s) recorded as accepted by Credits Officer; separate member response bypassed.`:nextNote]);
-    if(directRitahShortcut)for(const stage of ["committee-review","executive-authorization"])
+    if(directStaffShortcut)for(const stage of ["officer-review","committee-review","executive-authorization"])
       await client.query("INSERT INTO loan_workflow_events (loan_id,stage,action,actor_id,comment) VALUES ($1,$2,'shortcut-authorized',$3,$4)",
-        [created.id,stage,req.user.id,"Stage approved through the requested direct-disbursement shortcut by the submitting staff member; individual committee votes were not recorded."]);
+        [created.id,stage,req.user.id,"Stage approved through the staff direct-to-disbursement shortcut; committee votes were not required."]);
     return created;
   });
-  await audit({userId:req.user.id,action:directRitahShortcut?"RITAH_DIRECT_LOAN_SHORTCUT":staffGuarantorShortcut?"LOAN_APPLIED_GUARANTOR_CONFIRMED_BY_CREDITS":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directRitahShortcut?" - committee and Executive stages bypassed for direct disbursement":staffGuarantorShortcut?" - selected guarantors recorded accepted by Credits Officer":""}`,...metadata(req)});
+  await audit({userId:req.user.id,action:directStaffShortcut?"LOAN_DIRECT_STAFF_DISBURSEMENT_SHORTCUT":staffGuarantorShortcut?"LOAN_APPLIED_GUARANTOR_CONFIRMED_BY_CREDITS":"LOAN_APPLIED",entityType:"loan",entityId:String(row.id),details:`${ref} - UGX ${amount} - loan date ${loanDate}${directStaffShortcut?" - direct to disbursement; officer, committee and Executive stages bypassed":staffGuarantorShortcut?" - selected guarantors recorded accepted by Credits Officer":""}`,...metadata(req)});
   res.status(201).json({id:row.id,reference:ref,status:initialStatus,maximumEligible:policyMaximum,processingFee,borrowerCover,remainingToCover,guarantorsRequired:pledges.length,supportingDocuments:supportingFiles.length});
 }));
 app.post("/api/loans/:id/complete-rounding",auth,asyncRoute(async(req,res)=>{
