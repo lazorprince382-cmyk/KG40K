@@ -5533,7 +5533,8 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
       WHERE active_guarantee.member_id=m.id
         AND active_guarantee.status IN ('pending','accepted')
         AND active_loan.status NOT IN ('rejected','completed','closed')),0)::int AS "activeGuarantees",
-    COALESCE((SELECT COUNT(*) FROM loans running WHERE running.member_id=m.id AND running.status IN ('active','overdue')),0)::int AS "runningLoans",
+    COALESCE((SELECT COUNT(*) FROM loans running WHERE running.member_id=m.id AND running.status IN ('active','overdue')
+      AND running.security_type IN ('savings','savings_and_shares')),0)::int AS "runningLoans",
     COALESCE((SELECT SUM(active_loan.amount) FROM loan_guarantors active_guarantee JOIN loans active_loan ON active_loan.id=active_guarantee.loan_id WHERE active_guarantee.member_id=m.id AND active_guarantee.status IN ('pending','accepted') AND active_loan.status NOT IN ('rejected','completed','closed')),0)::float AS guaranteed
     FROM members m JOIN users u ON u.member_id=m.id WHERE m.id=ANY($1::bigint[]) AND m.status='active' AND m.deleted_at IS NULL AND u.active=true`,[guarantorIds])).rows:[];
   if(savingsSecurity&&guarantors.length!==guarantorIds.length)return res.status(400).json({error:"Every guarantor must be an active member with a login account"});
@@ -5796,9 +5797,11 @@ app.get("/api/loans/guarantor-candidates",auth,asyncRoute(async(req,res)=>{
         AND lg.status IN ('pending','accepted')
         AND l.status NOT IN ('rejected','completed','closed')),0)::int AS "activeGuarantees",
     COALESCE((SELECT COUNT(*) FROM loans running
-      WHERE running.member_id=m.id AND running.status IN ('active','overdue')),0)::int AS "runningLoans",
+      WHERE running.member_id=m.id AND running.status IN ('active','overdue')
+        AND running.security_type IN ('savings','savings_and_shares')),0)::int AS "runningLoans",
     (SELECT running.reference FROM loans running
       WHERE running.member_id=m.id AND running.status IN ('active','overdue')
+        AND running.security_type IN ('savings','savings_and_shares')
       ORDER BY CASE WHEN running.status='overdue' THEN 0 ELSE 1 END, running.id DESC LIMIT 1) AS "runningLoanReference"
     FROM members m
     WHERE m.status='active' AND m.id<>$1 AND m.member_number NOT LIKE 'G40-HIST-%'
@@ -5883,7 +5886,7 @@ app.post("/api/loans/:id/finance-verification",auth,(_req,res)=>res.status(410).
     payment=round(amount*monthlyRate*factor/(factor-1));
   }
   const startDate=loan.disbursed_at?new Date(loan.disbursed_at):new Date();
-  const startIso=startDate.toISOString().slice(0,10);
+  const startIso=kampalaDateKey(startDate);
   let balance=round(amount);
   for(let installment=1;installment<=n;installment++){
     const openingBalance=balance;
@@ -5892,8 +5895,8 @@ app.post("/api/loans/:id/finance-verification",auth,(_req,res)=>res.status(410).
     if(principal>openingBalance)principal=openingBalance;
     const total=round(principal+interest);
     await client.query(`INSERT INTO loan_repayment_schedule (loan_id,installment_number,due_date,opening_balance,principal,interest,total_due,status)
-      VALUES ($1,$2::int,(date_trunc('month',$3::date)+($2::int::text||' months')::interval)::date,$4,$5,$6,$7,
-        CASE WHEN (date_trunc('month',$3::date)+($2::int::text||' months')::interval)::date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END)`,
+      VALUES ($1,$2::int,($3::date+($2::int::text||' months')::interval)::date,$4,$5,$6,$7,
+        CASE WHEN ($3::date+($2::int::text||' months')::interval)::date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END)`,
       [loan.id,installment,startIso,openingBalance,principal,interest,total]);
     balance=round(Math.max(0,openingBalance-principal));
   }
@@ -5917,7 +5920,7 @@ async function completeLoanDisbursement(client,{loan,disbursement,method,destina
       VALUES ($1,$2,$3,$4,'disbursed',$5,$5,$5,$6,$7,$7,$7)`,[loan.id,fullAmount,method,destination,userId,transactionReference,when]);
   }
   const activated=await client.query(`UPDATE loans SET status='active',amount=$1,balance=$1,processing_fee=$2,disbursed_at=$5,
-      due_date=(date_trunc('month',$5::timestamptz AT TIME ZONE 'Africa/Kampala')+($3||' months')::interval)::date
+      due_date=((($5::timestamptz AT TIME ZONE 'Africa/Kampala')::date)+($3||' months')::interval)::date
     WHERE id=$4 AND status NOT IN ('active','overdue','completed') RETURNING id,reference`,[fullAmount,processingFee,loan.term_months,loan.id,when]);
   if(activated.rowCount!==1){const error=new Error("Loan status changed before disbursement");error.status=409;throw error;}
   const memberDetails=(await client.query("SELECT full_name FROM members WHERE id=$1",[loan.member_id])).rows[0];
@@ -7490,6 +7493,22 @@ async function runScheduledMaintenance() {
   }catch(error){console.error("Loan policy visibility update failed:",error.message);}
   const graceDays=0;
   await transaction(async client=>{
+    // Keep unpaid installments on the member's monthly disbursement-day anniversary.
+    await client.query(`WITH shifted AS (
+      SELECT s.id,
+        (((l.disbursed_at AT TIME ZONE 'Africa/Kampala')::date)+(s.installment_number::text||' months')::interval)::date AS target_date
+      FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id
+      WHERE l.status IN ('active','overdue') AND l.disbursed_at IS NOT NULL AND s.status<>'paid'
+        AND s.due_date=(date_trunc('month',l.disbursed_at AT TIME ZONE 'Africa/Kampala')+(s.installment_number::text||' months')::interval)::date
+    )
+    UPDATE loan_repayment_schedule s SET due_date=shifted.target_date,
+      status=CASE WHEN s.paid_amount>0.005 THEN 'partial'
+        WHEN shifted.target_date<(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'overdue'
+        WHEN shifted.target_date=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN 'due' ELSE 'upcoming' END
+    FROM shifted WHERE shifted.id=s.id AND shifted.target_date<>s.due_date`);
+    await client.query(`UPDATE loans l SET due_date=(((l.disbursed_at AT TIME ZONE 'Africa/Kampala')::date)+(l.term_months::text||' months')::interval)::date
+      WHERE l.status IN ('active','overdue') AND l.disbursed_at IS NOT NULL
+        AND l.due_date=(date_trunc('month',l.disbursed_at AT TIME ZONE 'Africa/Kampala')+(l.term_months::text||' months')::interval)::date`);
     // No grace window: unpaid installments become overdue the day after the due date.
     await client.query(`UPDATE loan_repayment_schedule SET status='due'
       WHERE status='upcoming' AND due_date<=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AND paid_amount<total_due`);
