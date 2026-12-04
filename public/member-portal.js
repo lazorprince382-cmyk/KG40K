@@ -200,7 +200,7 @@
     if(activeLoan){
       return `<div class="member-loan-cta-body">
         <p class="member-loan-cta-label">YOU HAVE AN ACTIVE LOAN</p>
-        <p class="member-loan-cta-copy">${esc(activeLoan.reference)} · next ${money(activeLoan.nextPaymentAmount||0)}${activeLoan.nextDueDate?` on ${date(activeLoan.nextDueDate)}`:""}</p>
+        <p class="member-loan-cta-copy">${esc(activeLoan.reference)} · loan taken ${money(activeLoan.amount)} · next payment ${money(activeLoan.nextPaymentAmount||0)}${activeLoan.nextDueDate?` on ${date(activeLoan.nextDueDate)}`:""}</p>
         ${canActOnMember()?`<button type="button" class="button member-loan-cta-btn" data-member-repay="${activeLoan.id}" data-settle="0">${icons.receipt}Pay loan</button>`:`<button type="button" class="button member-loan-cta-btn secondary" data-member-page="member-loans">${icons.loans}View my loans</button>`}
       </div>`;
     }
@@ -333,6 +333,7 @@
         <div class="member-loan-progress-bar"><i style="width:${progressPct}%"></i></div>
         <div class="member-loan-progress-meta"><span>${progressPct}% repaid</span><span>${money(totalPaid)} of ${money(totalDue)}</span></div>
         <div class="member-loan-totals">
+          <span>Loan taken <strong>${money(x.amount)}</strong></span>
           <span>Total repayment <strong>${money(totalDue)}</strong></span>
           <span>Cash received <strong>${money(netDisbursed)}</strong></span>
           <span>Interest (2%/mo) <strong>${money(totalInterest)}</strong></span>
@@ -346,7 +347,7 @@
         <small class="member-loan-fee-note">Pay in full: principal ${money(x.balance)} + first-month interest ${money(x.firstMonthInterestRemaining||0)}.</small>
         ${canActOnMember()?`<div class="member-loan-actions"><button class="button primary" data-member-repay="${x.id}" data-settle="0">${icons.receipt}Pay loan</button><button class="button secondary" data-member-repay="${x.id}" data-settle="1">${icons.check}Pay in full</button></div>`:""}</article>`;
     }).join("");
-    const rows=all.map(x=>`<tr><td><strong>${esc(x.reference)}</strong></td><td>${esc(x.product)}</td><td>${money(x.totalDue||x.amount)}</td><td>${money(Math.max(0,Number(x.amount||0)-Number(x.processingFee||0)))}</td><td>${x.termMonths} months</td><td>${x.lastPaidAmount!=null?`${money(x.lastPaidAmount)}<small class="table-sub">${date(x.lastPaidAt)}${x.lastPaidReceipt?` · ${esc(x.lastPaidReceipt)}`:""}</small>`:"—"}</td><td>${money(x.nextPaymentAmount||0)}</td><td>${date(x.nextDueDate)}</td><td>${status(x.status)}</td></tr>`).join("");
+    const rows=all.map(x=>`<tr><td><strong>${esc(x.reference||"Loan taken")}</strong><small class="table-sub">Loan amount ${money(x.amount)}</small></td><td>${esc(x.product)}</td><td>${money(x.totalDue||x.amount)}</td><td>${money(Math.max(0,Number(x.amount||0)-Number(x.processingFee||0)))}</td><td>${x.termMonths} months</td><td>${x.lastPaidAmount!=null?`${money(x.lastPaidAmount)}<small class="table-sub">${date(x.lastPaidAt)}${x.lastPaidReceipt?` · ${esc(x.lastPaidReceipt)}`:""}</small>`:"—"}</td><td>${money(x.nextPaymentAmount||0)}</td><td>${date(x.nextDueDate)}</td><td>${status(x.status)}</td></tr>`).join("");
     const historyRows=history.map(x=>`<tr><td><strong>${esc(x.reference)}</strong></td><td>${esc(x.product)}</td><td>${money(x.totalDue||x.amount)}</td><td>${money(x.totalPaid||x.totalDue||x.amount)}</td><td>${x.lastPaidAmount!=null?`${money(x.lastPaidAmount)}<small class="table-sub">${date(x.lastPaidAt)}</small>`:"—"}</td><td>${x.termMonths} months</td><td>${date(x.dueDate||x.createdAt)}</td><td>${status(x.status)}</td></tr>`).join("");
     const paymentRows=payments.map(t=>`<tr><td><strong>${esc(t.receiptNumber||t.reference)}</strong><small class="table-sub">${esc(t.externalReference||"")}</small></td><td>${esc(t.loanReference||"—")}</td><td>${money(t.amount)}</td><td>${esc(t.method||"—")}</td><td>${date(t.verifiedAt||t.createdAt)}</td><td>${status(t.status)}</td></tr>`).join("");
     const sched=C()?.financialYearProgress?.savingsSchedule;

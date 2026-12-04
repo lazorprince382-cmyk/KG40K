@@ -266,10 +266,17 @@ module.exports = function registerMemberAccountApi({
             AND (c.schedule_id IS NULL OR ps.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date)),0)::float AS "penaltyAmount",
         (SELECT MIN(due_date) FROM loan_repayment_schedule WHERE loan_id=l.id AND status<>'paid' AND paid_amount<total_due) AS "nextDueDate",
         (
-          COALESCE((SELECT ROUND(SUM(GREATEST(0,s.interest-s.interest_paid)+GREATEST(0,s.principal-s.principal_paid))::numeric,2)::float
-            FROM loan_repayment_schedule s
-            WHERE s.loan_id=l.id AND s.status<>'paid'
-              AND s.due_date <= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date),0)
+          COALESCE(
+            (SELECT ROUND(SUM(GREATEST(0,s.interest-COALESCE(s.interest_paid,0)-COALESCE(s.interest_waived,0))
+              +GREATEST(0,s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0)))::numeric,2)::float
+              FROM loan_repayment_schedule s WHERE s.loan_id=l.id AND s.status<>'paid'
+                AND s.due_date <= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AND s.paid_amount<s.total_due),
+            (SELECT ROUND(GREATEST(0,s.total_due-COALESCE(s.paid_amount,0))::numeric,2)::float
+              FROM loan_repayment_schedule s WHERE s.loan_id=l.id AND s.status<>'paid' AND s.paid_amount<s.total_due
+              ORDER BY s.due_date,s.installment_number LIMIT 1),
+            ROUND((CASE WHEN p.annual_rate=0 THEN l.amount/NULLIF(l.term_months,0)
+              ELSE l.amount*(p.annual_rate/1200.0)*POWER(1+p.annual_rate/1200.0,l.term_months)
+                /(POWER(1+p.annual_rate/1200.0,l.term_months)-1) END)::numeric,2)::float)
           + COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c
             WHERE c.loan_id=l.id AND c.status IN ('outstanding','partial') AND c.charge_type <> 'Processing fee' AND c.charge_type <> 'Late payment penalty'),0)
           + COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c
