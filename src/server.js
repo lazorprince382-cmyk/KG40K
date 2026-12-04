@@ -5511,7 +5511,7 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
   }
   // A member qualifies when monthly savings are up to date through the current month
   const savingsSchedule=await loadMemberSchedule(memberId);
-  if(savingsSchedule&&Number(savingsSchedule.shortBy)>0.5){
+  if(!canManageLoans&&savingsSchedule&&Number(savingsSchedule.shortBy)>0.5){
     const short=Math.round(Number(savingsSchedule.shortBy));
     return res.status(400).json({error:`Your monthly savings are not up to date. Amount remaining to complete target for ${savingsSchedule.monthLabel}: UGX ${short.toLocaleString()}.`,remainingToCompleteTarget:short,fiscalYear:savingsSchedule.monthLabel});
   }
