@@ -632,9 +632,10 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
         amountPaid = roundMoney(schedulePaid);
       }
     }
+    const penaltyPaid = Math.min(rawPenalty, Number(row.penaltyPaid || 0));
     const remainingPrincipal = Math.max(0, principal - Number(row.principalPaid || 0));
     const remainingInterest = Math.max(0, interest - Number(row.interestPaid || 0));
-    const outstanding = isPaid ? 0 : roundMoney(remainingPrincipal + remainingInterest + rawPenalty);
+    const outstanding = isPaid ? 0 : roundMoney(remainingPrincipal + remainingInterest + rawPenalty - penaltyPaid);
     const dueAmount = roundMoney(emi + rawPenalty);
     return {
       ...row,
@@ -643,7 +644,7 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
       penalty: rawPenalty,
       dueAmount,
       outstanding,
-      amountPaid,
+      amountPaid: roundMoney(amountPaid + penaltyPaid),
       surplusPaid,
     };
   });
@@ -680,6 +681,8 @@ async function loadActiveLoanReports() {
               s.opening_balance::float AS "openingBalance", s.principal::float, s.interest::float,
               s.total_due::float AS "totalDue", s.paid_amount::float AS "paidAmount",
               s.principal_paid::float AS "principalPaid", s.interest_paid::float AS "interestPaid", s.status,
+              COALESCE((SELECT SUM(c.paid_amount) FROM loan_charges c
+                WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'),0)::float AS "penaltyPaid",
               CASE
                 WHEN s.status='paid' THEN 0
                 WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
