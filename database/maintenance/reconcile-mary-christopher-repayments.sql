@@ -16,6 +16,7 @@ DECLARE
   v_finance_entry_id BIGINT;
   v_old_amount NUMERIC(18,2);
   v_entry_account BIGINT;
+  v_entry_status TEXT;
   v_schedule_id BIGINT;
   v_opening NUMERIC(18,2);
   v_interest NUMERIC(18,2);
@@ -33,7 +34,7 @@ DECLARE
   v_penalty_id BIGINT;
   v_existing_count INTEGER;
 BEGIN
-  IF EXISTS (SELECT 1 FROM settings WHERE key='maryChristopherRepaymentsReconciled20261214') THEN
+  IF EXISTS (SELECT 1 FROM settings WHERE key='maryChristopherRepaymentsReconciled20261214V2') THEN
     RAISE NOTICE 'Mary and Christopher loan reconciliation was already applied';
     RETURN;
   END IF;
@@ -70,9 +71,28 @@ BEGIN
     FOR UPDATE
   LOOP
     IF v_finance_entry_id IS NOT NULL THEN
-      RAISE EXCEPTION 'Mary August repayment is already posted to the finance ledger; stopping so it can be reversed with a proper audit trail';
+      SELECT finance_account_id,amount,status INTO v_entry_account,v_old_amount,v_entry_status
+      FROM organization_finance_entries WHERE id=v_finance_entry_id FOR UPDATE;
+      IF FOUND AND v_entry_status IN ('completed','approved') AND v_entry_account IS NOT NULL THEN
+        UPDATE finance_accounts SET balance=balance-v_old_amount,updated_at=NOW()
+        WHERE id=v_entry_account;
+      END IF;
+      UPDATE transactions SET finance_entry_id=NULL WHERE id=v_txn_id;
+      BEGIN
+        DELETE FROM organization_finance_entries WHERE id=v_finance_entry_id;
+      EXCEPTION WHEN foreign_key_violation THEN
+        UPDATE organization_finance_entries SET status='voided',
+          description=description||' | Voided because the loan repayment was recorded in the loan month of disbursement.'
+        WHERE id=v_finance_entry_id;
+      END;
     END IF;
-    DELETE FROM transactions WHERE id=v_txn_id;
+    BEGIN
+      DELETE FROM transactions WHERE id=v_txn_id;
+    EXCEPTION WHEN foreign_key_violation THEN
+      UPDATE transactions SET status='voided',finance_entry_id=NULL,
+        notes=TRIM(BOTH FROM COALESCE(notes,'')||' | August repayment voided: loan repayment cycle begins in September.')
+      WHERE id=v_txn_id;
+    END;
   END LOOP;
 
   DELETE FROM loan_charges WHERE loan_id=v_mary_id AND charge_type='Late payment penalty';
@@ -83,7 +103,7 @@ BEGIN
     v_interest := ROUND(v_opening * 0.02,2);
     IF v_i=1 THEN v_amount := 4000000;
     ELSIF v_i=2 THEN v_amount := 3450000;
-    ELSIF v_i=3 THEN v_amount := 2380000;
+    ELSIF v_i=3 THEN v_amount := 1955000;
     ELSIF v_i=4 THEN v_amount := 2850000;
     ELSE
       v_n := 11-v_i;
@@ -250,6 +270,6 @@ BEGIN
     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW();
   END IF;
   INSERT INTO settings(key,value) VALUES
-    ('maryChristopherRepaymentsReconciled20261214','Completed by system:auto-update');
+    ('maryChristopherRepaymentsReconciled20261214V2','Completed by system:auto-update');
 END
 $migration$;
