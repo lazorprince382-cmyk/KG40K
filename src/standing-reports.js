@@ -1017,6 +1017,41 @@ function drawActiveLoanReports(doc, loans, label) {
     y += 10;
     cellText(doc, "Repayment schedule", x0, y, pageW, 16, { bold: true, size: 11, color: NAVY });
     y += 16;
+    const timelineSchedule = loan.schedule.length === 1 && loan.payments.length > 1
+      ? (() => {
+          const installment = loan.schedule[0];
+          const emi = roundMoney(Number(installment.principal || 0) + Number(installment.interest || 0));
+          let outstanding = emi;
+          const rows = [{
+            ...installment,
+            penalty: 0,
+            dueAmount: emi,
+            outstanding: emi,
+            amountPaid: 0,
+            surplusPaid: 0,
+          }];
+          loan.payments.forEach((payment, paymentIndex) => {
+            const penalty = paymentIndex === 0 ? Number(installment.penalty || 0) : 0;
+            const dueAmount = roundMoney(outstanding + penalty);
+            const paid = Number(payment.amount || 0);
+            outstanding = roundMoney(Math.max(0, dueAmount - paid));
+            rows.push({
+              installment: "",
+              dueDate: payment.paidAt,
+              openingBalance: null,
+              principal: null,
+              interest: null,
+              penalty,
+              dueAmount,
+              outstanding,
+              amountPaid: paid,
+              surplusPaid: 0,
+              status: "paid",
+            });
+          });
+          return rows;
+        })()
+      : loan.schedule;
     y = drawMiniTable(doc, x0, y, [
       { w: 32, label: "#", align: "center" },
       { w: 78, label: "Due date", align: "left" },
@@ -1029,12 +1064,12 @@ function drawActiveLoanReports(doc, loans, label) {
       { w: 76, label: "Paid amount", align: "right" },
       { w: 64, label: "Surplus", align: "right" },
       { w: 72, label: "Status", align: "left" },
-    ], loan.schedule.map((s) => [
+    ], timelineSchedule.map((s) => [
       s.installment,
       formatDay(s.dueDate),
-      moneyExact(s.openingBalance),
-      moneyExact(s.principal),
-      moneyExact(s.interest),
+      s.openingBalance == null ? "" : moneyExact(s.openingBalance),
+      s.principal == null ? "" : moneyExact(s.principal),
+      s.interest == null ? "" : moneyExact(s.interest),
       dashMoney(s.penalty),
       moneyExact(s.dueAmount),
       moneyExact(s.outstanding),
