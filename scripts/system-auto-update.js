@@ -101,6 +101,11 @@ if (!skipSync) {
     "scripts/sync-live-pack.js",
     ...(dryRun ? ["--dry-run"] : []),
   ], { optional: true });
+  if (!dryRun) {
+    run("Historical Mary / Christopher loan reconciliation", "node", [
+      "scripts/reconcile-mary-christopher-repayments.js",
+    ], { optional: true });
+  }
 } else {
   console.log("\n== Sync ==\nSkipped (--skip-sync)");
 }

@@ -33,6 +33,11 @@ DECLARE
   v_penalty_id BIGINT;
   v_existing_count INTEGER;
 BEGIN
+  IF EXISTS (SELECT 1 FROM settings WHERE key='maryChristopherRepaymentsReconciled20261214') THEN
+    RAISE NOTICE 'Mary and Christopher loan reconciliation was already applied';
+    RETURN;
+  END IF;
+
   SELECT l.id,l.member_id,m.full_name INTO v_mary_id,v_mary_member_id,v_mary_name
   FROM loans l JOIN members m ON m.id=l.member_id
   WHERE l.reference='LN-MARY-25M-20260808' AND m.full_name ILIKE 'Mary Babirye'
@@ -244,5 +249,7 @@ BEGIN
     FROM finance_accounts WHERE id=v_finance_account
     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW();
   END IF;
+  INSERT INTO settings(key,value) VALUES
+    ('maryChristopherRepaymentsReconciled20261214','Completed by system:auto-update');
 END
 $migration$;
