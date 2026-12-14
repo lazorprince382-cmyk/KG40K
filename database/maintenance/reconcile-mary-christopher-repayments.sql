@@ -13,6 +13,7 @@ DECLARE
   v_finance_department BIGINT;
   v_finance_account BIGINT;
   v_txn_id BIGINT;
+  v_mary_payment_ids BIGINT[];
   v_finance_entry_id BIGINT;
   v_old_amount NUMERIC(18,2);
   v_entry_account BIGINT;
@@ -26,15 +27,17 @@ DECLARE
   v_total NUMERIC(18,2);
   v_due DATE;
   v_paid_at TIMESTAMPTZ;
+  v_entry_date DATE;
   v_i INTEGER;
   v_n INTEGER;
   v_ref TEXT;
   v_method TEXT;
+  v_txn_method TEXT;
   v_amount NUMERIC(18,2);
   v_penalty_id BIGINT;
   v_existing_count INTEGER;
 BEGIN
-  IF EXISTS (SELECT 1 FROM settings WHERE key='maryChristopherRepaymentsReconciled20261214V2') THEN
+  IF EXISTS (SELECT 1 FROM settings WHERE key='maryChristopherRepaymentsReconciled20261214V3') THEN
     RAISE NOTICE 'Mary and Christopher loan reconciliation was already applied';
     RETURN;
   END IF;
@@ -95,6 +98,14 @@ BEGIN
     END;
   END LOOP;
 
+  SELECT ARRAY_AGG(id ORDER BY created_at,id) INTO v_mary_payment_ids
+  FROM transactions
+  WHERE loan_id=v_mary_id AND type='Loan repayment' AND status='completed'
+    AND (created_at AT TIME ZONE 'Africa/Kampala')::date >= DATE '2026-09-01';
+  IF COALESCE(CARDINALITY(v_mary_payment_ids),0)>4 THEN
+    RAISE EXCEPTION 'Mary has more than four completed repayments after August; refusing to discard a receipt';
+  END IF;
+
   DELETE FROM loan_charges WHERE loan_id=v_mary_id AND charge_type='Late payment penalty';
   v_opening := 25000000;
   v_monthly_payment := NULL;
@@ -119,24 +130,17 @@ BEGIN
 
     IF v_i<=4 THEN
       v_paid_at := (v_due::timestamp + TIME '12:00') AT TIME ZONE 'Africa/Kampala';
-      SELECT COUNT(*) INTO v_existing_count FROM transactions
-      WHERE loan_id=v_mary_id AND type='Loan repayment'
-        AND (created_at AT TIME ZONE 'Africa/Kampala')::date >= date_trunc('month',v_due)::date
-        AND (created_at AT TIME ZONE 'Africa/Kampala')::date < (date_trunc('month',v_due)+interval '1 month')::date;
-      IF v_existing_count>1 THEN
-        RAISE EXCEPTION 'Mary has multiple repayment rows in %; refusing to combine or discard receipts',to_char(v_due,'YYYY-MM');
-      ELSIF v_existing_count=1 THEN
-        SELECT id,finance_entry_id INTO v_txn_id,v_finance_entry_id FROM transactions
-        WHERE loan_id=v_mary_id AND type='Loan repayment'
-          AND (created_at AT TIME ZONE 'Africa/Kampala')::date >= date_trunc('month',v_due)::date
-          AND (created_at AT TIME ZONE 'Africa/Kampala')::date < (date_trunc('month',v_due)+interval '1 month')::date
-        FOR UPDATE;
-        UPDATE transactions SET amount=v_amount,method='Unspecified',status='completed',
+      IF COALESCE(CARDINALITY(v_mary_payment_ids),0)>=v_i THEN
+        v_txn_id := v_mary_payment_ids[v_i];
+        SELECT finance_entry_id,method,created_at INTO v_finance_entry_id,v_txn_method,v_paid_at
+        FROM transactions WHERE id=v_txn_id FOR UPDATE;
+        UPDATE transactions SET amount=v_amount,method=v_txn_method,status='completed',
           notes='Reconciled to the member-reported monthly payment; interest applied first at 2% on the opening principal.',
-          created_at=v_paid_at,verified_by=v_actor,verified_at=v_paid_at
+          verified_by=COALESCE(verified_by,v_actor),verified_at=COALESCE(verified_at,v_paid_at)
         WHERE id=v_txn_id;
       ELSE
         v_ref := 'RPY-MARY-' || to_char(v_due,'YYYYMMDD');
+        v_txn_method := 'Unspecified';
         INSERT INTO transactions
           (reference,receipt_number,member_id,loan_id,type,method,amount,status,external_reference,notes,
            recorded_by,verified_by,verified_at,created_at,submission_source)
@@ -146,15 +150,16 @@ BEGIN
         RETURNING id INTO v_txn_id;
         v_finance_entry_id := NULL;
       END IF;
+      v_ref := 'MARY-' || to_char(v_due,'YYYYMMDD');
+      v_entry_date := (v_paid_at AT TIME ZONE 'Africa/Kampala')::date;
 
       IF v_finance_entry_id IS NULL THEN
-        v_ref := 'MARY-' || to_char(v_due,'YYYYMMDD');
         INSERT INTO organization_finance_entries
           (department_id,reference,entry_type,category,description,counterparty,payment_method,amount,status,
            receipt_number,transaction_date,recorded_by,approved_by,approved_at,finance_account_id)
         VALUES (v_finance_department,'FIN-CORR-'||v_ref,'income','Loan repayment',
-          'Reconciled monthly loan repayment from '||v_mary_name||' ('||to_char(v_due,'YYYY-MM-DD')||').',
-          v_mary_name,'Unspecified',v_amount,'completed','FRC-CORR-'||v_ref,v_due,v_actor,v_actor,v_paid_at,v_finance_account)
+          'Reconciled monthly loan repayment from '||v_mary_name||' ('||to_char(v_entry_date,'YYYY-MM-DD')||').',
+          v_mary_name,v_txn_method,v_amount,'completed','FRC-CORR-'||v_ref,v_entry_date,v_actor,v_actor,v_paid_at,v_finance_account)
         RETURNING id INTO v_finance_entry_id;
         UPDATE finance_accounts SET balance=balance+v_amount,updated_at=NOW() WHERE id=v_finance_account;
         UPDATE transactions SET finance_entry_id=v_finance_entry_id WHERE id=v_txn_id;
@@ -164,8 +169,8 @@ BEGIN
         IF NOT FOUND THEN
           RAISE EXCEPTION 'A Mary repayment points to a missing finance entry';
         END IF;
-        UPDATE organization_finance_entries SET amount=v_amount,transaction_date=v_due,
-          payment_method='Unspecified',status='completed',approved_by=COALESCE(approved_by,v_actor),
+        UPDATE organization_finance_entries SET amount=v_amount,transaction_date=v_entry_date,
+          payment_method=v_txn_method,status='completed',approved_by=COALESCE(approved_by,v_actor),
           approved_at=COALESCE(approved_at,v_paid_at)
         WHERE id=v_finance_entry_id;
         IF v_entry_account IS NOT NULL THEN
@@ -270,6 +275,6 @@ BEGIN
     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW();
   END IF;
   INSERT INTO settings(key,value) VALUES
-    ('maryChristopherRepaymentsReconciled20261214V2','Completed by system:auto-update');
+    ('maryChristopherRepaymentsReconciled20261214V3','Completed by system:auto-update');
 END
 $migration$;
