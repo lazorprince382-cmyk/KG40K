@@ -1,7 +1,9 @@
 "use strict";
 
-// Unpaid principal of a loan row aliased as `loans` (capped at the stored balance).
-const LOAN_PRINCIPAL_LEFT_SQL = `LEAST(loans.balance,COALESCE((SELECT SUM(GREATEST(s.principal-s.principal_paid,0)) FROM loan_repayment_schedule s WHERE s.loan_id=loans.id),loans.balance))`;
+// The schedule is the source of truth for unpaid principal when one exists.
+// `loans.balance` can be stale (including zero after an overpayment was
+// incorrectly applied), so it must not cap the schedule's remaining principal.
+const LOAN_PRINCIPAL_LEFT_SQL = `COALESCE((SELECT SUM(GREATEST(s.principal-s.principal_paid,0)) FROM loan_repayment_schedule s WHERE s.loan_id=loans.id),loans.balance)`;
 
 const LOAN_INTEREST_LEFT_SQL = `COALESCE((SELECT SUM(GREATEST(s.interest-COALESCE(s.interest_paid,0),0)) FROM loan_repayment_schedule s WHERE s.loan_id=loans.id),0)`;
 
