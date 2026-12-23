@@ -7616,6 +7616,41 @@ async function runScheduledMaintenance() {
       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=u.id AND n.title='Loan repayment due in 5 days'
         AND n.message='Loan '||l.reference||' installment of UGX '||TRIM(TO_CHAR(GREATEST(0,s.total_due-s.paid_amount),'FM999,999,999,990.00'))||
           ' is due on '||to_char(s.due_date,'DD/MM/YYYY')||'. Please pay by the due date to avoid a late penalty.')`);
+    await client.query(`WITH official_committee AS (
+        SELECT DISTINCT u.id AS user_id
+        FROM governance_appointments g
+        JOIN governance_bodies b ON b.id=g.body_id
+        JOIN members m ON m.id=g.linked_member_id
+        JOIN users u ON u.member_id=m.id
+        WHERE b.code='credit-committee' AND g.status='active' AND u.active=true
+      ), committee_recipients AS (
+        SELECT user_id FROM official_committee
+        UNION
+        SELECT u.id
+        FROM department_assignments da
+        JOIN departments d ON d.id=da.department_id
+        JOIN users u ON u.id=da.user_id
+        WHERE d.code='credits' AND da.active=true AND u.active=true
+          AND (da.can_edit=true OR da.can_approve=true)
+          AND NOT EXISTS (SELECT 1 FROM official_committee)
+      )
+      INSERT INTO notifications (user_id,title,message)
+      SELECT DISTINCT committee_recipients.user_id,'Credit Committee: loan due in 5 days',
+        'Member '||m.full_name||' has loan '||l.reference||' with UGX '||
+        TRIM(TO_CHAR(GREATEST(0,s.total_due-s.paid_amount),'FM999,999,999,990.00'))||
+        ' due on '||to_char(s.due_date,'DD/MM/YYYY')||'. Please follow up before the due date.'
+      FROM loan_repayment_schedule s
+      JOIN loans l ON l.id=s.loan_id
+      JOIN members m ON m.id=l.member_id
+      CROSS JOIN committee_recipients
+      WHERE s.due_date=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date+5
+        AND s.status<>'paid' AND s.paid_amount<s.total_due AND l.status IN ('active','overdue')
+        AND NOT EXISTS (
+          SELECT 1 FROM notifications n WHERE n.user_id=committee_recipients.user_id
+            AND n.title='Credit Committee: loan due in 5 days'
+            AND n.message='Member '||m.full_name||' has loan '||l.reference||' with UGX '||
+              TRIM(TO_CHAR(GREATEST(0,s.total_due-s.paid_amount),'FM999,999,999,990.00'))||
+              ' due on '||to_char(s.due_date,'DD/MM/YYYY')||'. Please follow up before the due date.')`);
     await client.query(`INSERT INTO notifications (user_id,title,message)
       SELECT u.id,'Loan repayment due tomorrow','Loan '||l.reference||' has an installment due tomorrow.'
       FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id JOIN users u ON u.member_id=l.member_id AND u.active=true
