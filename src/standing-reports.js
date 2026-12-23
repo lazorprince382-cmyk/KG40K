@@ -619,7 +619,7 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
     const interest = Number(row.interest || 0);
     const emi = roundMoney(principal + interest);
     const assessed = roundMoney(principal * (rate / 100));
-    const rawPenalty = penaltyActive ? (Number(row.penalty || 0) || assessed) : 0;
+    const rawPenalty = penaltyActive ? (Number(row.penalty || 0) || (!isPaid ? assessed : 0)) : 0;
     const schedulePaid = Number(row.paidAmount || 0);
     let amountPaid = schedulePaid;
     let surplusPaid = 0;

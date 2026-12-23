@@ -6067,7 +6067,7 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
   const hasStaffAccess=req.user.role!=="Member"&&await canAccessLoanRecords(req.user);
   if(!isBorrower&&!isGuarantor&&!hasStaffAccess)return res.status(403).json({error:"Loan access denied"});
   const helpers=await getLoanApprovals();
-  const [guarantors,events,schedule,repayments,disbursement,creditsProgress,executiveProgress,supportingDocuments]=await Promise.all([
+  const [guarantors,events,schedule,repayments,penaltyEvents,disbursement,creditsProgress,executiveProgress,supportingDocuments]=await Promise.all([
     query(`SELECT lg.id,m.full_name AS name,m.member_number AS "memberNumber",lg.status,lg.response_note AS note,lg.responded_at AS "respondedAt"
       FROM loan_guarantors lg JOIN members m ON m.id=lg.member_id WHERE lg.loan_id=$1`,[loan.id]),
     query(`SELECT e.id,e.stage,e.action,e.comment,e.created_at AS "createdAt",
@@ -6104,10 +6104,15 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
         ELSE 0
       END::float AS "penaltyOutstanding"
       FROM loan_repayment_schedule s WHERE s.loan_id=$1 ORDER BY s.installment_number`,[loan.id]),
-    query(`SELECT amount::float, created_at AS "createdAt"
+    query(`SELECT id,reference,method,amount::float,created_at AS "createdAt",notes
       FROM transactions
       WHERE loan_id=$1 AND type='Loan repayment' AND status='completed'
       ORDER BY created_at,id`,[loan.id]),
+    query(`SELECT c.id,c.schedule_id AS "scheduleId",c.penalty_period AS "penaltyPeriod",
+        c.amount::float,c.paid_amount::float AS "paidAmount",c.status,
+        (c.penalty_period+1) AS "assessedDate"
+      FROM loan_charges c WHERE c.loan_id=$1 AND c.charge_type='Late payment penalty'
+      ORDER BY c.penalty_period,c.id`,[loan.id]),
     one(`SELECT amount::float,method,destination,status,transaction_reference AS "transactionReference",
       prepared_at AS "preparedAt",authorized_at AS "authorizedAt",disbursed_at AS "disbursedAt" FROM loan_disbursements WHERE loan_id=$1`,[loan.id]),
     helpers.approvalProgress(loan.id,"credits"),
@@ -6134,8 +6139,8 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
     const emi=roundMoney(principal+interest);
     const rate=Number(loan.late_penalty_rate||5);
     const assessed=roundMoney(principal*(rate/100));
-    const rawPenalty=penaltyActive?(Number(row.penalty||0)||assessed):0;
-    const rawOutstanding=penaltyActive?(Number(row.penaltyOutstanding||0)||assessed):0;
+    const rawPenalty=penaltyActive?(Number(row.penalty||0)||(!isPaid?assessed:0)):0;
+    const rawOutstanding=penaltyActive?(Number(row.penaltyOutstanding||0)||(!isPaid?assessed:0)):0;
     const schedulePaid=Number(row.paidAmount||0);
     let amountPaid=schedulePaid;
     let surplusPaid=0;
@@ -6167,7 +6172,8 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
       surplusPaid
     };
   });
-  res.json({loan,guarantors:guarantors.rows,events:events.rows,schedule:scheduleRows,disbursement,
+  res.json({loan,guarantors:guarantors.rows,events:events.rows,schedule:scheduleRows,
+    repayments:repayments.rows,penaltyEvents:penaltyEvents.rows,disbursement,
     supportingDocuments:docs,
     approvalQueues:{credits:creditsProgress,executive:executiveProgress},
     canCurrentUserDecide:{

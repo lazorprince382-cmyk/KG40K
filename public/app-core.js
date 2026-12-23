@@ -5359,6 +5359,56 @@ function loanApplicationDetailsHtml(loan,supportingDocuments=[]) {
     <div class="loan-application-grid">${rows.map(([label,value])=>`<div><span>${label}</span><strong>${value}</strong></div>`).join("")}</div>
     ${collateral}${document}`;
 }
+function loanScheduleTimelineRows(details) {
+  const schedules=details.schedule||[],payments=details.repayments||[],penalties=details.penaltyEvents||[];
+  const dateKey=value=>{
+    if(!value)return "";
+    if(typeof value==="string"&&/^\d{4}-\d{2}-\d{2}/.test(value))return value.slice(0,10);
+    const date=new Date(value);
+    return Number.isNaN(date.getTime())?"":date.toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"});
+  };
+  const dateLabel=value=>{
+    const key=dateKey(value);return key?new Date(`${key}T12:00:00`).toLocaleDateString("en-GB"):"—";
+  };
+  const paymentsBySchedule=new Map();
+  if(schedules.length===1){paymentsBySchedule.set(Number(schedules[0].scheduleId),payments);}
+  else{
+    let cursor=0;
+    schedules.forEach(row=>{
+      const target=Number(row.paidAmount||0);
+      if(target<=0||cursor>=payments.length)return;
+      const assigned=[];let total=0;
+      while(cursor<payments.length&&(assigned.length===0||total+0.005<target)){
+        const payment=payments[cursor++];assigned.push(payment);total+=Number(payment.amount||0);
+      }
+      paymentsBySchedule.set(Number(row.scheduleId),assigned);
+    });
+  }
+  return schedules.flatMap(row=>{
+    const principal=Number(row.principal||0),interest=Number(row.interest||0);
+    const emi=Math.round((principal+interest)*100)/100;
+    const scheduleId=Number(row.scheduleId);
+    const events=[
+      ...penalties.filter(event=>Number(event.scheduleId)===scheduleId).map(event=>({kind:"penalty",date:dateKey(event.assessedDate),amount:Number(event.amount||0)})),
+      ...(paymentsBySchedule.get(scheduleId)||[]).map(payment=>({kind:"payment",date:dateKey(payment.createdAt),amount:Number(payment.amount||0)})),
+    ].filter(event=>event.date).sort((a,b)=>a.date.localeCompare(b.date)||(a.kind===b.kind?0:a.kind==="penalty"?-1:1));
+    const rows=[`<tr class="${row.status==="overdue"?"is-overdue":row.status==="due"?"is-due":""}"><td>${row.installment}</td><td>${dateLabel(row.dueDate)}</td><td>—</td><td>${money(row.openingBalance)}</td><td>${money(principal)}</td><td>${money(interest)}</td><td>—</td><td class="cell-main">${money(emi)}</td><td>${money(emi)}</td><td>—</td><td>—</td><td>${status(row.status)}</td></tr>`];
+    let outstanding=emi;
+    for(const event of events){
+      if(event.kind==="penalty"){
+        const due=Math.round((outstanding+event.amount)*100)/100;outstanding=due;
+        rows.push(`<tr><td></td><td>${dateLabel(event.date)}</td><td>—</td><td></td><td></td><td></td><td class="penalty-cell">${money(event.amount)}</td><td class="cell-main">${money(due)}</td><td>${money(outstanding)}</td><td>—</td><td>—</td><td>${status("overdue")}</td></tr>`);
+      }else{
+        const due=outstanding,paid=event.amount;
+        outstanding=Math.round(Math.max(0,due-paid)*100)/100;
+        const surplus=Math.round(Math.max(0,paid-due)*100)/100;
+        rows.push(`<tr><td></td><td>—</td><td>${dateLabel(event.date)}</td><td></td><td></td><td></td><td>—</td><td class="cell-main">${money(due)}</td><td>${money(outstanding)}</td><td>${money(paid)}</td><td>${surplus?money(surplus):"—"}</td><td>${status("paid")}</td></tr>`);
+      }
+    }
+    return rows;
+  }).join("");
+}
+
 async function openLoanDetails(referenceOrId) {
   const key=String(referenceOrId||"");
   let loanId=null;
@@ -5398,27 +5448,7 @@ async function openLoanDetails(referenceOrId) {
       ${details.canCurrentUserDecide?.executive?`<div class="form-actions loan-decision-actions"><button type="button" class="button primary" data-exec-loan-decision="${loan.id}" data-decision="authorize">Approve loan</button><button type="button" class="button secondary" data-exec-loan-decision="${loan.id}" data-decision="return">Request information</button><button type="button" class="button secondary" data-exec-loan-decision="${loan.id}" data-decision="reject">Reject</button></div>`:""}
       ${details.canCurrentUserDecide?.credits&&["officer-review","pending","review","correction","committee-review"].includes(loan.status)?`<div class="form-actions loan-decision-actions"><button type="button" class="button primary" data-credits-loan="${loan.id}" data-credit-decision="approve">Approve (Credits)</button><button type="button" class="button secondary" data-credits-loan="${loan.id}" data-credit-decision="return">Request information</button><button type="button" class="button secondary" data-credits-loan="${loan.id}" data-credit-decision="reject">Reject</button></div>`:""}
       ${details.disbursement?`<h3 class="loan-section-title">Disbursement</h3><div class="notice ${details.disbursement.status==="disbursed"?"":"warning"}">${icons.wallet}<div><strong>${money(details.disbursement.amount)} · ${escapeHtml(details.disbursement.status)}</strong><p>${escapeHtml(disbursementMethodLine(details.disbursement))}${details.disbursement.transactionReference?` · ${escapeHtml(details.disbursement.transactionReference)}`:""}</p>${details.disbursement.status==="disbursed"?`<p>Processing fee ${money(loan.processing_fee||0)} · ${escapeHtml(disbursementNetLabel(details.disbursement.method))} ${money(Math.max(0,Number(details.disbursement.amount||loan.amount||0)-Number(loan.processing_fee||0)))}</p>`:`<p>Credits Officer must choose Cash, Mobile Money, or Bank transfer before paying the member.</p>`}</div></div>`:""}
-      ${details.schedule.length?`<h3 class="loan-section-title">Repayment schedule</h3><p class="page-subtitle" style="margin:-4px 0 10px">Due = principal + interest, plus penalty for an unpaid missed month. Paid date shows when each installment was actually received.</p><div class="table-scroll repayment-scroll"><table class="loan-schedule-table"><thead><tr><th>#</th><th>Due date</th><th>Paid date</th><th>Opening</th><th>Principal</th><th>Interest</th><th>Penalty</th><th>Due</th><th>Outstanding</th><th>Paid amount</th><th>Surplus</th><th>Status</th></tr></thead><tbody>${details.schedule.map(row=>{
-        const dueKey=typeof row.dueDate==="string"&&/^\d{4}-\d{2}-\d{2}/.test(row.dueDate)?row.dueDate.slice(0,10):(row.dueDate?new Date(row.dueDate).toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"}):"");
-        const todayKey=new Date().toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"});
-        const isPaid=row.status==="paid";
-        const penaltyActive=Boolean(dueKey&&dueKey<todayKey);
-        const due=dueKey?new Date(`${dueKey}T12:00:00`):null;
-        const principal=Number(row.principal)||0;
-        const interest=Number(row.interest)||0;
-        const penalty=(penaltyActive||row.status==="overdue")
-          ?(Number(row.penalty)||(!isPaid?Math.round(principal*0.05*100)/100:0))
-          :0;
-        const dueAmount=Math.round((principal+interest+penalty)*100)/100;
-        const remainingPrincipal=Math.max(0,principal-(Number(row.principalPaid)||0));
-        const remainingInterest=Math.max(0,interest-(Number(row.interestPaid)||0));
-        const penaltyOutstanding=row.penaltyOutstanding==null?penalty:Number(row.penaltyOutstanding)||0;
-        const outstanding=Math.round((remainingPrincipal+remainingInterest+penaltyOutstanding)*100)/100;
-        const amountPaid=Number(row.amountPaid!=null?row.amountPaid:row.paidAmount)||0;
-        const paidDate=row.paidAt?new Date(row.paidAt).toLocaleDateString("en-GB",{timeZone:"Africa/Kampala"}):"—";
-        const surplus=Number(row.surplusPaid||0);
-        return `<tr class="${row.status==="overdue"?"is-overdue":row.status==="due"?"is-due":""}"><td>${row.installment}</td><td>${due?due.toLocaleDateString():"—"}</td><td>${paidDate}</td><td>${money(row.openingBalance)}</td><td>${money(principal)}</td><td>${money(interest)}</td><td class="penalty-cell">${penalty?money(penalty):"—"}</td><td class="cell-main">${money(dueAmount)}</td><td>${money(outstanding)}</td><td>${amountPaid?money(amountPaid):"—"}</td><td>${surplus?money(surplus):"—"}</td><td>${status(row.status)}</td></tr>`;
-      }).join("")}</tbody></table></div>`:""}
+      ${details.schedule.length?`<h3 class="loan-section-title">Repayment schedule</h3><p class="page-subtitle" style="margin:-4px 0 10px">Installment dues, payment dates and each monthly penalty are shown in date order. Extra payment surplus reduces later principal and interest.</p><div class="table-scroll repayment-scroll"><table class="loan-schedule-table"><thead><tr><th>#</th><th>Due / penalty date</th><th>Paid date</th><th>Opening</th><th>Principal</th><th>Interest</th><th>Penalty</th><th>Due</th><th>Outstanding</th><th>Paid amount</th><th>Surplus</th><th>Status</th></tr></thead><tbody>${loanScheduleTimelineRows(details)}</tbody></table></div>`:""}
       <div class="form-actions"><button class="button primary" data-close-2>Done</button></div></div></div></div>`);
     document.querySelector("[data-close]").onclick=closeModal;document.querySelector("[data-close-2]").onclick=closeModal;
     document.querySelectorAll("#modal-backdrop [data-exec-loan-decision]").forEach(el=>el.addEventListener("click",async()=>{closeModal();await executiveLoanDecision(el.dataset.execLoanDecision,el.dataset.decision);}));
