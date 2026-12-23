@@ -7696,7 +7696,11 @@ initialize().then(async()=>{
     const dispersed=await disperseOrganizationDocuments();
     if(dispersed.moved)console.log(`Document library: moved ${dispersed.moved} file(s) into department shelves`);
   }catch(error){console.warn("Document disperse skipped:",error.message);}
-  await runScheduledMaintenance();
+  try{
+    await runScheduledMaintenance();
+  }catch(error){
+    console.error("Initial scheduled maintenance failed; continuing app startup:",error.message);
+  }
   const maintenanceTimer=setInterval(()=>runScheduledMaintenance().catch(error=>console.error("Scheduled maintenance failed:",error.message)),60*60*1000);
   maintenanceTimer.unref();
   app.listen(port,"0.0.0.0",()=>console.log(`Kasangati G40 Kwagalana running at http://localhost:${port}`));
