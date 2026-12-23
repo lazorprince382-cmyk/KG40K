@@ -3570,11 +3570,31 @@ async function firstMonthInterestRemaining(client,loanId){
     FROM loan_repayment_schedule WHERE loan_id=$1 AND installment_number=1`,[loanId])).rows[0];
   return Number(row?.remaining||0);
 }
+async function assessOverdueLoanPenalties(client,loanId){
+  await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
+    SELECT s.loan_id,'Late payment penalty',ROUND(s.principal*p.late_penalty_rate/100,2),'outstanding',
+      'Monthly 5% penalty assessed after the installment due date',s.id,periods.penalty_period
+    FROM loan_repayment_schedule s
+    JOIN loans l ON l.id=s.loan_id
+    JOIN loan_products p ON p.id=l.product_id
+    CROSS JOIN LATERAL generate_series(
+      s.due_date::timestamp,
+      (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date::timestamp,
+      INTERVAL '1 month'
+    ) AS periods(penalty_period)
+    WHERE s.loan_id=$1
+      AND periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+      AND l.status IN ('active','overdue')
+      AND s.status<>'paid' AND s.paid_amount<s.total_due
+    ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
+      WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`,[loanId]);
+}
 async function applyLoanRepayment(client,loanId,amount,options={}){
   // Early full settlement always includes unpaid first-month interest; later months' interest is waived.
   const settleEarlyFull=!!(options.settleEarlyFull||options.settlePrincipalOnly);
   const loan=(await client.query("SELECT * FROM loans WHERE id=$1 FOR UPDATE",[loanId])).rows[0];
   if(!loan||!["active","overdue"].includes(loan.status)){const error=new Error("Choose an active loan and enter a positive repayment");error.status=400;throw error;}
+  await assessOverdueLoanPenalties(client,loan.id);
   let remaining=amount,chargeApplied=0,interestApplied=0,principalApplied=0;
   const charges=(await client.query(`SELECT * FROM loan_charges WHERE loan_id=$1 AND status IN ('outstanding','partial')
     AND charge_type <> 'Processing fee' ORDER BY assessed_at,id FOR UPDATE`,[loan.id])).rows;
@@ -7587,11 +7607,23 @@ async function runScheduledMaintenance() {
       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=u.id AND n.title='Loan repayment overdue'
         AND n.message LIKE 'Loan '||l.reference||'%' AND n.created_at>=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date)`);
     await client.query(`INSERT INTO notifications (user_id,title,message)
+      SELECT u.id,'Loan repayment due in 5 days',
+        'Loan '||l.reference||' installment of UGX '||TRIM(TO_CHAR(GREATEST(0,s.total_due-s.paid_amount),'FM999,999,999,990.00'))||
+        ' is due on '||to_char(s.due_date,'DD/MM/YYYY')||'. Please pay by the due date to avoid a late penalty.'
+      FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id JOIN users u ON u.member_id=l.member_id AND u.active=true
+      WHERE s.due_date=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date+5
+        AND s.status<>'paid' AND s.paid_amount<s.total_due AND l.status IN ('active','overdue')
+      AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=u.id AND n.title='Loan repayment due in 5 days'
+        AND n.message='Loan '||l.reference||' installment of UGX '||TRIM(TO_CHAR(GREATEST(0,s.total_due-s.paid_amount),'FM999,999,999,990.00'))||
+          ' is due on '||to_char(s.due_date,'DD/MM/YYYY')||'. Please pay by the due date to avoid a late penalty.')`);
+    await client.query(`INSERT INTO notifications (user_id,title,message)
       SELECT u.id,'Loan repayment due tomorrow','Loan '||l.reference||' has an installment due tomorrow.'
       FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id JOIN users u ON u.member_id=l.member_id AND u.active=true
-      WHERE s.due_date=CURRENT_DATE+1 AND s.status<>'paid'
+      WHERE s.due_date=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date+1
+        AND s.status<>'paid' AND s.paid_amount<s.total_due AND l.status IN ('active','overdue')
       AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=u.id AND n.title='Loan repayment due tomorrow'
-        AND n.message='Loan '||l.reference||' has an installment due tomorrow.' AND n.created_at>=CURRENT_DATE)`);
+        AND n.message='Loan '||l.reference||' has an installment due tomorrow.'
+        AND n.created_at>=(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date)`);
     await client.query(`INSERT INTO notifications (user_id,title,message)
       SELECT DISTINCT u.id,'Budget threshold alert',d.name||' budget utilization is '||ROUND(b.used_amount/NULLIF(b.allocated_amount,0)*100)||'%.'
       FROM finance_budgets b JOIN departments d ON d.id=b.department_id
