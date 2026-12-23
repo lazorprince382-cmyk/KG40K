@@ -614,7 +614,7 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
   const rate = Number(loan.latePenaltyRate || 5);
   return scheduleRows.map((row) => {
     const isPaid = row.status === "paid";
-    const penaltyActive = !isPaid && isPastDueDate(row.dueDate, todayKey);
+    const penaltyActive = isPastDueDate(row.dueDate, todayKey);
     const principal = Number(row.principal || 0);
     const interest = Number(row.interest || 0);
     const emi = roundMoney(principal + interest);
@@ -635,7 +635,7 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
     const penaltyPaid = Math.min(rawPenalty, Number(row.penaltyPaid || 0));
     const remainingPrincipal = Math.max(0, principal - Number(row.principalPaid || 0));
     const remainingInterest = Math.max(0, interest - Number(row.interestPaid || 0));
-    const outstanding = isPaid ? 0 : roundMoney(remainingPrincipal + remainingInterest + rawPenalty - penaltyPaid);
+    const outstanding = roundMoney(remainingPrincipal + remainingInterest + Number(row.penaltyOutstanding || 0));
     const dueAmount = roundMoney(emi + rawPenalty);
     return {
       ...row,
@@ -684,15 +684,17 @@ async function loadActiveLoanReports() {
               COALESCE((SELECT SUM(c.paid_amount) FROM loan_charges c
                 WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'),0)::float AS "penaltyPaid",
               CASE
-                WHEN s.status='paid' THEN 0
                 WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
-                  COALESCE(NULLIF((SELECT ROUND(c.amount::numeric,2) FROM loan_charges c
+                  COALESCE(NULLIF((SELECT ROUND(SUM(c.amount)::numeric,2) FROM loan_charges c
                     WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
                       AND c.status IN ('outstanding','partial','settled')
-                    ORDER BY c.id DESC LIMIT 1),0),
+                    ),0),
                     ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2))
                 ELSE 0
-              END::float AS penalty
+              END::float AS penalty,
+              COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c
+                WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
+                  AND c.status IN ('outstanding','partial')),0)::float AS "penaltyOutstanding"
        FROM loan_repayment_schedule s
        WHERE s.loan_id = ANY($1::bigint[])
        ORDER BY s.loan_id, s.installment_number`,

@@ -5402,17 +5402,18 @@ async function openLoanDetails(referenceOrId) {
         const dueKey=typeof row.dueDate==="string"&&/^\d{4}-\d{2}-\d{2}/.test(row.dueDate)?row.dueDate.slice(0,10):(row.dueDate?new Date(row.dueDate).toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"}):"");
         const todayKey=new Date().toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"});
         const isPaid=row.status==="paid";
-        const penaltyActive=!isPaid&&Boolean(dueKey&&dueKey<todayKey);
+        const penaltyActive=Boolean(dueKey&&dueKey<todayKey);
         const due=dueKey?new Date(`${dueKey}T12:00:00`):null;
         const principal=Number(row.principal)||0;
         const interest=Number(row.interest)||0;
-        const penalty=(!isPaid&&(penaltyActive||row.status==="overdue"))
+        const penalty=(penaltyActive||row.status==="overdue")
           ?(Number(row.penalty)||Math.round(principal*0.05*100)/100)
           :0;
         const dueAmount=Math.round((principal+interest+penalty)*100)/100;
         const remainingPrincipal=Math.max(0,principal-(Number(row.principalPaid)||0));
         const remainingInterest=Math.max(0,interest-(Number(row.interestPaid)||0));
-        const outstanding=isPaid?0:Math.round((remainingPrincipal+remainingInterest+penalty)*100)/100;
+        const penaltyOutstanding=row.penaltyOutstanding==null?penalty:Number(row.penaltyOutstanding)||0;
+        const outstanding=Math.round((remainingPrincipal+remainingInterest+penaltyOutstanding)*100)/100;
         const amountPaid=Number(row.amountPaid!=null?row.amountPaid:row.paidAmount)||0;
         const surplus=Number(row.surplusPaid||0);
         return `<tr class="${row.status==="overdue"?"is-overdue":row.status==="due"?"is-due":""}"><td>${row.installment}</td><td>${due?due.toLocaleDateString():"—"}</td><td>${money(row.openingBalance)}</td><td>${money(principal)}</td><td>${money(interest)}</td><td class="penalty-cell">${penalty?money(penalty):"—"}</td><td class="cell-main">${money(dueAmount)}</td><td>${money(outstanding)}</td><td>${amountPaid?money(amountPaid):"—"}</td><td>${surplus?money(surplus):"—"}</td><td>${status(row.status)}</td></tr>`;
