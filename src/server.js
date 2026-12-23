@@ -7588,8 +7588,9 @@ async function runScheduledMaintenance() {
         ) AS v(installment_number,paid_at)
       )
       UPDATE loan_repayment_schedule s SET paid_at=dates.paid_at
-      FROM dates JOIN loans l ON l.id=s.loan_id
-      WHERE l.reference='LN-MARY-25M-20260808' AND s.installment_number=dates.installment_number`);
+      FROM dates,loans l
+      WHERE l.id=s.loan_id AND l.reference='LN-MARY-25M-20260808'
+        AND s.installment_number=dates.installment_number`);
     await client.query(`DELETE FROM loan_charges c USING loans l,loan_repayment_schedule s
       WHERE c.loan_id=l.id AND c.schedule_id=s.id AND s.loan_id=l.id
         AND l.reference='LN-MARY-25M-20260808' AND c.charge_type='Late payment penalty'
