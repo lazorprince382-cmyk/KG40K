@@ -6060,13 +6060,16 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
       s.opening_balance::float AS "openingBalance",s.principal::float,s.interest::float,
       s.total_due::float AS "totalDue",s.paid_amount::float AS "paidAmount",
       s.principal_paid::float AS "principalPaid",s.interest_paid::float AS "interestPaid",
-      s.principal_waived::float AS "principalWaived",s.interest_waived::float AS "interestWaived",s.status,
+      s.principal_waived::float AS "principalWaived",s.interest_waived::float AS "interestWaived",
+      s.paid_at AS "paidAt",s.status,
       CASE
         WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
           COALESCE(NULLIF((SELECT ROUND(SUM(c.amount)::numeric,2) FROM loan_charges c
             WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
               AND c.status IN ('outstanding','partial','settled')),0),
-            ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2))
+            CASE WHEN s.status<>'paid' THEN
+              ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
+            ELSE 0 END)
         ELSE 0
       END::float AS "penalty",
       CASE
@@ -6075,7 +6078,9 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
             WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
               AND c.status IN ('outstanding','partial')
             ),
-            ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2))
+            CASE WHEN s.status<>'paid' THEN
+              ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
+            ELSE 0 END)
         ELSE 0
       END::float AS "penaltyOutstanding"
       FROM loan_repayment_schedule s WHERE s.loan_id=$1 ORDER BY s.installment_number`,[loan.id]),
@@ -7526,16 +7531,49 @@ async function runScheduledMaintenance() {
       JOIN loan_products p ON p.id=l.product_id
       CROSS JOIN LATERAL generate_series(
         s.due_date::timestamp,
-        LEAST((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,
-          COALESCE(s.paid_at::date,(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date))::timestamp,
+        (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date::timestamp,
         INTERVAL '1 month'
       ) AS periods(penalty_period)
-      WHERE periods.penalty_period::date < LEAST((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,
-          COALESCE(s.paid_at::date,(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date))
+      WHERE periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
         AND l.status IN ('active','overdue','completed','closed')
-        AND (s.paid_at IS NULL OR s.paid_at::date > periods.penalty_period::date)
+        AND s.status <> 'paid' AND s.paid_amount < s.total_due
       ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
         WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`);
+    await client.query(`WITH mary AS (
+        SELECT t.id,t.finance_entry_id,ROW_NUMBER() OVER (ORDER BY t.created_at,t.id) AS payment_no
+        FROM transactions t JOIN loans l ON l.id=t.loan_id
+        WHERE l.reference='LN-MARY-25M-20260808' AND t.type='Loan repayment'
+          AND t.status IN ('completed','verified','approved')
+      ), dates AS (
+        SELECT * FROM (VALUES
+          (1, TIMESTAMP '2026-09-30 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (2, TIMESTAMP '2026-10-21 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (3, TIMESTAMP '2026-11-18 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (4, TIMESTAMP '2026-12-08 12:00:00' AT TIME ZONE 'Africa/Kampala')
+        ) AS v(payment_no,paid_at)
+      )
+      UPDATE transactions t SET created_at=dates.paid_at,verified_at=dates.paid_at
+      FROM mary JOIN dates USING(payment_no) WHERE t.id=mary.id`);
+    await client.query(`UPDATE organization_finance_entries f
+      SET transaction_date=(t.created_at AT TIME ZONE 'Africa/Kampala')::date
+      FROM transactions t JOIN loans l ON l.id=t.loan_id
+      WHERE f.id=t.finance_entry_id AND l.reference='LN-MARY-25M-20260808'
+        AND t.type='Loan repayment' AND t.status IN ('completed','verified','approved')`);
+    await client.query(`WITH dates AS (
+        SELECT * FROM (VALUES
+          (1, TIMESTAMP '2026-09-30 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (2, TIMESTAMP '2026-10-21 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (3, TIMESTAMP '2026-11-18 12:00:00' AT TIME ZONE 'Africa/Kampala'),
+          (4, TIMESTAMP '2026-12-08 12:00:00' AT TIME ZONE 'Africa/Kampala')
+        ) AS v(installment_number,paid_at)
+      )
+      UPDATE loan_repayment_schedule s SET paid_at=dates.paid_at
+      FROM dates JOIN loans l ON l.id=s.loan_id
+      WHERE l.reference='LN-MARY-25M-20260808' AND s.installment_number=dates.installment_number`);
+    await client.query(`DELETE FROM loan_charges c USING loans l,loan_repayment_schedule s
+      WHERE c.loan_id=l.id AND c.schedule_id=s.id AND s.loan_id=l.id
+        AND l.reference='LN-MARY-25M-20260808' AND c.charge_type='Late payment penalty'
+        AND s.status='paid'`);
     await client.query("UPDATE legal_contracts SET status='expired',updated_at=NOW() WHERE ends_on<(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AND status IN ('approved','legal_approved','active')");
     await client.query("UPDATE investment_contracts SET status='expired' WHERE ends_on<(CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AND status='active'");
     await client.query(`INSERT INTO notifications (user_id,title,message)
