@@ -715,13 +715,44 @@ async function loadActiveLoanReports() {
       [ids]
     )
   ).rows;
+  const penaltyCharges = (
+    await query(
+      `SELECT c.loan_id AS "loanId",s.installment_number AS installment,
+              c.penalty_period::text AS "penaltyPeriod",
+              SUM(c.amount)::float AS amount,SUM(c.paid_amount)::float AS "paidAmount"
+       FROM loan_charges c
+       JOIN loan_repayment_schedule s ON s.id=c.schedule_id
+       WHERE c.loan_id=ANY($1::bigint[]) AND c.charge_type='Late payment penalty'
+         AND c.penalty_period IS NOT NULL
+       GROUP BY c.loan_id,s.installment_number,c.penalty_period
+       ORDER BY c.loan_id,c.penalty_period,s.installment_number`,
+      [ids]
+    )
+  ).rows;
   return loans.map((loan) => {
     const loanPayments = payments.filter((row) => Number(row.loanId) === Number(loan.id));
     const loanSchedule = schedule.filter((row) => Number(row.loanId) === Number(loan.id));
+    const loanPenaltyCharges = penaltyCharges.filter((row) => Number(row.loanId) === Number(loan.id));
+    const penaltyCycles = new Map();
+    for (const charge of loanPenaltyCharges) {
+      const period = String(charge.penaltyPeriod || "").slice(0, 10);
+      if (!period) continue;
+      let cycle = penaltyCycles.get(period);
+      if (!cycle) {
+        const assessedAt = new Date(`${period}T12:00:00Z`);
+        assessedAt.setUTCDate(assessedAt.getUTCDate() + 1);
+        cycle = { assessedAt, installments: [], amount: 0, unpaid: 0 };
+        penaltyCycles.set(period, cycle);
+      }
+      cycle.installments.push(Number(charge.installment));
+      cycle.amount = roundMoney(cycle.amount + Number(charge.amount || 0));
+      cycle.unpaid = roundMoney(cycle.unpaid + Math.max(0, Number(charge.amount || 0) - Number(charge.paidAmount || 0)));
+    }
     return {
       ...loan,
       schedule: decorateScheduleRows(loan, loanSchedule, loanPayments.map((p) => Number(p.amount || 0))),
       payments: loanPayments,
+      penaltyCycles: [...penaltyCycles.values()],
     };
   });
 }
@@ -1096,6 +1127,22 @@ function drawActiveLoanReports(doc, loans, label) {
       "",
     ]]), { header: NAVY });
     y += 14;
+    if (loan.penaltyCycles?.length) {
+      cellText(doc, "Monthly penalty buildup", x0, y, pageW, 16, { bold: true, size: 11, color: NAVY });
+      y += 16;
+      y = drawMiniTable(doc, x0, y, [
+        { w: 100, label: "Assessed date", align: "left" },
+        { w: 190, label: "Installments overdue", align: "left" },
+        { w: 120, label: "Penalty added", align: "right", bold: true },
+        { w: 120, label: "Still unpaid", align: "right" },
+      ], loan.penaltyCycles.map((cycle) => [
+        formatDay(cycle.assessedAt),
+        cycle.installments.map((number) => `#${number}`).join(", "),
+        moneyExact(cycle.amount),
+        moneyExact(cycle.unpaid),
+      ]), { header: BLUE });
+      y += 14;
+    }
   });
   if (!loans.length) {
     cellText(doc, "No active loans.", x0, y, pageW, 20, { size: 10, color: "#5B6B7C" });
