@@ -210,6 +210,17 @@ BEGIN
     '5% penalty on UGX 7,000,000 principal after the 7 Nov 2026 due date',v_schedule_id,
     DATE '2026-11-07','2026-11-08 12:00:00+03','2026-11-30 12:00:00+03')
   RETURNING id INTO v_penalty_id;
+  -- Reassess on Dec 8 using only principal still overdue after the Nov 30
+  -- and Dec 5 receipts. The Nov penalty and first-month interest were cleared.
+  INSERT INTO loan_charges
+    (loan_id,charge_type,amount,paid_amount,status,reason,schedule_id,penalty_period,assessed_at)
+  VALUES (v_chris_id,'Late payment penalty',224500,0,'outstanding',
+    '5% monthly penalty on UGX 4,490,000 overdue principal remaining on 8 Dec 2026',v_schedule_id,
+    DATE '2026-12-07','2026-12-08 12:00:00+03')
+  ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
+    WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL
+    DO UPDATE SET amount=EXCLUDED.amount,paid_amount=0,status='outstanding',reason=EXCLUDED.reason,
+      assessed_at=EXCLUDED.assessed_at;
   UPDATE loan_repayment_schedule SET due_date=DATE '2026-11-07',opening_balance=7000000,
     principal=7000000,interest=140000,total_due=7140000,principal_paid=2510000,interest_paid=140000,
     paid_amount=2650000,status='overdue',paid_at=NULL WHERE id=v_schedule_id;

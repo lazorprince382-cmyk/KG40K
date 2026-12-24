@@ -108,6 +108,9 @@ if (!skipSync) {
     run("Christopher December reducing-principal penalty reconciliation", "node", [
       "scripts/reconcile-christopher-dec-penalty.js",
     ], { optional: true });
+    run("Jude overpayment and unpaid-month penalty reconciliation", "node", [
+      "scripts/reconcile-jude-overpayments.js",
+    ]);
   }
 } else {
   console.log("\n== Sync ==\nSkipped (--skip-sync)");
