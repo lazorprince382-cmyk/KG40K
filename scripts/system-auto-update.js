@@ -105,6 +105,9 @@ if (!skipSync) {
     run("Historical Mary / Christopher loan reconciliation", "node", [
       "scripts/reconcile-mary-christopher-repayments.js",
     ], { optional: true });
+    run("Christopher December reducing-principal penalty reconciliation", "node", [
+      "scripts/reconcile-christopher-dec-penalty.js",
+    ], { optional: true });
   }
 } else {
   console.log("\n== Sync ==\nSkipped (--skip-sync)");

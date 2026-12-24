@@ -3572,7 +3572,7 @@ async function firstMonthInterestRemaining(client,loanId){
 }
 async function assessOverdueLoanPenalties(client,loanId){
   await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
-    SELECT s.loan_id,'Late payment penalty',ROUND(s.principal*p.late_penalty_rate/100,2),'outstanding',
+    SELECT s.loan_id,'Late payment penalty',ROUND(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*p.late_penalty_rate/100,2),'outstanding',
       'Monthly 5% penalty assessed after the installment due date',s.id,periods.penalty_period
     FROM loan_repayment_schedule s
     JOIN loans l ON l.id=s.loan_id
@@ -5526,7 +5526,9 @@ app.post("/api/loans",auth,upload.array("supportingDocument",10),(req,res,next)=
     WHERE lg.member_id=$1 AND lg.status IN ('pending','accepted')
       AND l.status NOT IN ('rejected','completed','closed')
     ORDER BY lg.id DESC LIMIT 1`,[memberId]);
-  if(activeGuarantee){
+  // Credits staff may apply on a member's behalf even when that member is
+  // already guaranteeing another active loan. Member self-service remains blocked.
+  if(activeGuarantee&&!canManageLoans){
     return res.status(400).json({error:`You cannot apply for a loan while guaranteeing ${activeGuarantee.borrower}'s loan ${activeGuarantee.reference}. Settle that loan first.`});
   }
   // A member qualifies when monthly savings are up to date through the current month
@@ -6088,7 +6090,7 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
             WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
               AND c.status IN ('outstanding','partial','settled')),0),
             CASE WHEN s.status<>'paid' THEN
-              ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
+              ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
             ELSE 0 END)
         ELSE 0
       END::float AS "penalty",
@@ -6099,7 +6101,7 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
               AND c.status IN ('outstanding','partial')
             ),
             CASE WHEN s.status<>'paid' THEN
-              ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
+              ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
             ELSE 0 END)
         ELSE 0
       END::float AS "penaltyOutstanding"
@@ -7550,7 +7552,7 @@ async function runScheduledMaintenance() {
         )`);
     // Assess 5% for every missed monthly period, starting the day after each installment due date.
     await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
-      SELECT s.loan_id,'Late payment penalty',ROUND(s.principal*p.late_penalty_rate/100,2),'outstanding',
+      SELECT s.loan_id,'Late payment penalty',ROUND(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*p.late_penalty_rate/100,2),'outstanding',
         'Monthly 5% penalty on a missed installment; assessed after the monthly due date',s.id,periods.penalty_period
       FROM loan_repayment_schedule s
       JOIN loans l ON l.id=s.loan_id
