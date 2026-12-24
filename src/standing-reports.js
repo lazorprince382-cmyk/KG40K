@@ -690,7 +690,10 @@ async function loadActiveLoanReports() {
                     WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
                       AND c.status IN ('outstanding','partial','settled')
                     ),0),
-                    ROUND((s.principal*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2))
+                    CASE WHEN s.status<>'paid' THEN
+                      ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)
+                        *(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
+                    ELSE 0 END)
                 ELSE 0
               END::float AS penalty,
               COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c
