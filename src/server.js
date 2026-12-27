@@ -4416,7 +4416,10 @@ app.get("/api/welfare/command-center",auth,requireWelfare("view"),asyncRoute(asy
       canEdit:Boolean(req.welfareAccess.can_edit),canApprove:Boolean(req.welfareAccess.can_approve)}
   });
 }));
-app.get("/api/welfare/monthly",auth,requireWelfare("view"),asyncRoute(async(req,res)=>{
+app.get("/api/welfare/monthly",auth,asyncRoute(async(req,res)=>{
+  const access=await departmentPermission(req.user,"welfare","view");
+  if(!access&&!['Executive Officer','Finance Officer','System Admin'].includes(req.user.role))
+    return res.status(403).json({error:"Your assignment does not allow access to monthly welfare"});
   const current=(await one(`SELECT to_char((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,'YYYY-MM') AS period`)).period;
   const period=String(req.query.period||current).slice(0,7);
   if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)||period<"2024-06"||period>current)
@@ -4436,11 +4439,11 @@ app.get("/api/welfare/monthly",auth,requireWelfare("view"),asyncRoute(async(req,
         AND (c.period=$1 OR to_char(c.contribution_date,'YYYY-MM')=$1)
     ) monthly ON true
     WHERE m.deleted_at IS NULL ORDER BY m.full_name,m.id`,[period])).rows;
-  res.json({period,perMember,members,access:req.welfareAccess});
+  res.json({period,perMember,members,access:access||{can_view:true,can_create:['Executive Officer','Finance Officer','System Admin'].includes(req.user.role)}});
 }));
 app.post("/api/welfare/monthly/:memberId/deduct",auth,asyncRoute(async(req,res)=>{
   const access=await departmentPermission(req.user,"welfare","create");
-  if(!access&&!['Executive Officer','System Admin'].includes(req.user.role))
+  if(!access&&!['Executive Officer','Finance Officer','System Admin'].includes(req.user.role))
     return res.status(403).json({error:"Your Welfare assignment does not allow monthly deductions"});
   const memberId=Number(req.params.memberId),period=String(req.body.period||"").slice(0,7);
   if(!Number.isSafeInteger(memberId)||memberId<1)return res.status(400).json({error:"Choose a valid member"});

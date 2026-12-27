@@ -106,7 +106,7 @@ Object.assign(pageMeta,{
   "investment-search":["Investment search","Search results"]
 });
 
-let state = { user: null, role: null, page: "dashboard", permissions: [], members: [], transactions: [], loans: [], withdrawals: [], audit: [], products: [], settings: {}, announcements: [], notifications: [], execHealthHidden:false, execHealthPickerOpen:false, execHealthVisible:null, welfareDepartmentTab:"overview", welfareMonthlyPeriod:null, welfareMonthly:null };
+let state = { user: null, role: null, page: "dashboard", permissions: [], members: [], transactions: [], loans: [], withdrawals: [], audit: [], products: [], settings: {}, announcements: [], notifications: [], execHealthHidden:false, execHealthPickerOpen:false, execHealthVisible:null, welfareDepartmentTab:"overview", financeDepartmentTab:"overview", welfareMonthlyPeriod:null, welfareMonthly:null };
 function loadExecHealthVisible(){
   try{
     const raw=localStorage.getItem("kg40k_exec_health");
@@ -1293,13 +1293,14 @@ function welfareMonthOptions(selected){
   }
   return options.reverse().join("");
 }
-function welfareTabs(active){
-  return `<div class="module-actions" style="margin:0 0 14px"><button type="button" class="button ${active==="overview"?"primary":"secondary"}" data-welfare-department-tab="overview">Overview</button><button type="button" class="button ${active==="monthly"?"primary":"secondary"}" data-welfare-department-tab="monthly">Monthly welfare</button></div>`;
+function welfareTabs(active,scope="welfare"){
+  const attribute=scope==="finance"?"data-finance-department-tab":"data-welfare-department-tab";
+  return `<div class="module-actions" style="margin:0 0 14px"><button type="button" class="button ${active==="overview"?"primary":"secondary"}" ${attribute}="overview">Overview</button><button type="button" class="button ${active==="monthly"?"primary":"secondary"}" ${attribute}="monthly">Monthly welfare</button></div>`;
 }
 function monthlyWelfareContent(){
   const data=state.welfareMonthly,period=state.welfareMonthlyPeriod||welfareCurrentPeriod();
   if(!data)return `<section class="exec-panel"><div class="exec-panel-head"><div><h3>Monthly welfare</h3><p>Select a month to review savings and manually deduct UGX 25,000 per member.</p></div></div><div class="exec-empty">Loading monthly welfare member list…</div></section>`;
-  const canDeduct=state.role==="Executive Officer"||state.role==="System Admin"||Boolean(state.welfare?.access?.canCreate);
+  const canDeduct=["Executive Officer","Finance Officer","System Admin"].includes(state.role)||Boolean(state.welfare?.access?.canCreate);
   const members=data.members||[],completed=members.filter(m=>Number(m.monthRecorded||0)>0).length;
   return `<section class="exec-panel">
     <div class="exec-panel-head"><div><h3>Monthly welfare</h3><p>${escapeHtml(data.period)} · ${money(data.perMember)} per member · ${completed} already recorded · ${members.length-completed} remaining</p></div><label class="field" style="margin:0;min-width:190px"><span>Welfare month</span><select data-welfare-month-select>${welfareMonthOptions(period)}</select></label></div>
@@ -1666,6 +1667,8 @@ function executiveSettingsView() {
 }
 function financeDashboardView() {
   const f=state.finance;if(!f)return `<div class="executive-loading">Loading Finance workspace?</div>`;
+  const activeTab=state.financeDepartmentTab||"overview";
+  if(activeTab==="monthly")return `${welfareTabs(activeTab,"finance")}${monthlyWelfareContent()}`;
   const s=f.stats;
   const historical=f.historicalPeriod;
   const cards=historical?[
@@ -1690,7 +1693,7 @@ function financeDashboardView() {
   const hour=new Date().getHours();
   const greeting=hour<12?"morning":hour<17?"afternoon":"evening";
   const firstName=escapeHtml((actor()||"there").split(" ")[0]);
-  return `<div class="finance-title-strip finance-welcome-strip"><div><h2>Good ${greeting}, ${firstName}</h2></div><div class="dashboard-year-control"><label>Financial year</label><select data-finance-fy>${yearOptions}</select></div></div>
+  return `${welfareTabs(activeTab,"finance")}<div class="finance-title-strip finance-welcome-strip"><div><h2>Good ${greeting}, ${firstName}</h2></div><div class="dashboard-year-control"><label>Financial year</label><select data-finance-fy>${yearOptions}</select></div></div>
     ${financeHistoricalSnapshot(f)}
     <div class="exec-stat-grid finance-card-grid cols-${cards.length===3?3:4}">${cards.map((card,index)=>financeStatCard(...card,index)).join("")}</div>
     ${financeSavingsApprovalQueue(f)}
@@ -4483,6 +4486,11 @@ function bind() {
   document.querySelectorAll("[data-welfare-department-tab]").forEach(button=>button.addEventListener("click",async()=>{
     const tab=button.dataset.welfareDepartmentTab;
     state.welfareDepartmentTab=tab;render();
+    if(tab==="monthly"&&!state.welfareMonthly)await loadMonthlyWelfare(state.welfareMonthlyPeriod||welfareCurrentPeriod());
+  }));
+  document.querySelectorAll("[data-finance-department-tab]").forEach(button=>button.addEventListener("click",async()=>{
+    const tab=button.dataset.financeDepartmentTab;
+    state.financeDepartmentTab=tab;render();
     if(tab==="monthly"&&!state.welfareMonthly)await loadMonthlyWelfare(state.welfareMonthlyPeriod||welfareCurrentPeriod());
   }));
   document.querySelector("[data-welfare-month-select]")?.addEventListener("change",event=>loadMonthlyWelfare(event.target.value));
