@@ -118,7 +118,7 @@ if (!skipSync) {
 // auto-update path and --skip-sync path both apply it before app restart.
 run("Jude penalty correction (UGX 1,759,958 total)", "node", [
   "scripts/reconcile-jude-overpayments.js",
-], { optional: true });
+]);
 
 const verifyTargets = ["server.js", "src/server.js", "src/db.js"];
 let verifyOk = true;

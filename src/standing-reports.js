@@ -1,6 +1,6 @@
 "use strict";
 const { pathToFileURL } = require("url");
-const pdfkitNodeEntry = path.join(path.dirname(require.resolve("pdfkit")), "pdfkit.node.mjs");
+const pdfkitNodeEntry = path.join(path.dirname(require.resolve("pdfkit/package.json")), "js", "pdfkit.node.mjs");
 let PDFDocumentPromise;
 function loadPDFDocument(){
   if(!PDFDocumentPromise)PDFDocumentPromise=import(pathToFileURL(pdfkitNodeEntry).href).then((module)=>module.default);
