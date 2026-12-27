@@ -1,5 +1,11 @@
 "use strict";
-const PDFDocument = require("pdfkit");
+const { pathToFileURL } = require("url");
+const pdfkitNodeEntry = path.join(path.dirname(require.resolve("pdfkit/package.json")), "js", "pdfkit.node.mjs");
+let PDFDocumentPromise;
+function loadPDFDocument(){
+  if(!PDFDocumentPromise)PDFDocumentPromise=import(pathToFileURL(pdfkitNodeEntry).href).then((module)=>module.default);
+  return PDFDocumentPromise;
+}
 const { query } = require("./db");
 const { loadScheduleSettings, expectedAtEndOf, monthIndex, monthKey } = require("./savings-schedule");
 const { loadWelfareStanding } = require("./welfare-standing");
@@ -1172,6 +1178,7 @@ function drawActiveLoanReports(doc, loans, label) {
 }
 
 async function buildStandingPdf(kind, { asOf, memberId } = {}) {
+  const PDFDocument=await loadPDFDocument();
   const parsed = parseAsOf(asOf);
   const label = asOfLabel(parsed);
   const member = await loadReportMember(memberId);
