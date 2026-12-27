@@ -108,17 +108,13 @@ if (!skipSync) {
     run("Christopher December reducing-principal penalty reconciliation", "node", [
       "scripts/reconcile-christopher-dec-penalty.js",
     ], { optional: true });
+    run("Jude overpayment and unpaid-month penalty reconciliation", "node", [
+      "scripts/reconcile-jude-overpayments.js",
+    ]);
   }
 } else {
   console.log("\n== Sync ==\nSkipped (--skip-sync)");
 }
-
-// Jude's one-time penalty correction is a required data fix, not part of the
-// broad live sync pack. Always run it after pulling/installing so the normal
-// auto-update path and --skip-sync path both apply it before app restart.
-run("Jude penalty correction (UGX 1,759,958 total)", "node", [
-  "scripts/reconcile-jude-overpayments.js",
-]);
 
 const verifyTargets = ["server.js", "src/server.js", "src/db.js"];
 let verifyOk = true;
