@@ -108,13 +108,15 @@ if (!skipSync) {
     run("Christopher December reducing-principal penalty reconciliation", "node", [
       "scripts/reconcile-christopher-dec-penalty.js",
     ], { optional: true });
-    run("Jude overpayment and unpaid-month penalty reconciliation", "node", [
-      "scripts/reconcile-jude-overpayments.js",
-    ]);
   }
 } else {
   console.log("\n== Sync ==\nSkipped (--skip-sync)");
 }
+
+// Correct Jude's fifth-installment penalty in normal and code-only updates.
+run("Jude fifth-installment penalty correction (UGX 149,577)", "node", [
+  "scripts/fix-jude-last-installment-penalty.js",
+], { optional: true });
 
 const verifyTargets = ["server.js", "src/server.js", "src/db.js"];
 let verifyOk = true;

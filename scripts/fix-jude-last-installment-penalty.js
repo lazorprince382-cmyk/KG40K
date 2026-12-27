@@ -1,0 +1,10 @@
+"use strict";
+const fs=require("fs");
+const path=require("path");
+const {Pool}=require("pg");
+const {requireDatabaseUrl}=require("./lib/load-database-url");
+const root=path.resolve(__dirname,"..");
+const databaseUrl=requireDatabaseUrl(root);
+const sql=fs.readFileSync(path.join(root,"database","maintenance","fix-jude-last-installment-penalty.sql"),"utf8");
+const pool=new Pool({connectionString:databaseUrl,max:1,connectionTimeoutMillis:12000,ssl:/railway|proxy|rlwy|neon|render/i.test(databaseUrl)&&!/127\.0\.0\.1|localhost/i.test(databaseUrl)?{rejectUnauthorized:false}:undefined});
+(async()=>{const client=await pool.connect();try{await client.query("BEGIN");await client.query(sql);await client.query("COMMIT");console.log("Jude fifth-installment penalty set to UGX 149,577.");}catch(error){await client.query("ROLLBACK");throw error;}finally{client.release();await pool.end();}})().catch(error=>{console.error("Jude fifth-installment penalty correction failed:",error.message);process.exitCode=1;});
