@@ -3,7 +3,9 @@ DECLARE
   v_loan_id BIGINT;
   v_first_id BIGINT;
   v_second_id BIGINT;
-  v_marker TEXT := 'jude-overpayments-and-monthly-penalties-20261223';
+  v_maturity_schedule_id BIGINT;
+  v_monthly_penalty NUMERIC(14,2);
+  v_marker TEXT := 'jude-overpayments-and-post-maturity-penalty-20261227';
   v_today DATE := (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date;
 BEGIN
   IF EXISTS (SELECT 1 FROM settings WHERE key=v_marker) THEN
@@ -66,18 +68,22 @@ BEGIN
   UPDATE loans SET balance=8799798.04,status='overdue',due_date=DATE '2026-09-13'
     WHERE id=v_loan_id;
 
-  INSERT INTO loan_charges (loan_id,charge_type,amount,paid_amount,status,reason,schedule_id,penalty_period,assessed_at)
-  SELECT s.loan_id,'Late payment penalty',ROUND(s.principal*p.late_penalty_rate/100,2),0,'outstanding',
-    'Monthly 5% penalty on unpaid installment principal; first two installments cleared without penalty',
-    s.id,periods.penalty_period,
-    ((periods.penalty_period::date+1)::timestamp AT TIME ZONE 'Africa/Kampala')
-  FROM loan_repayment_schedule s
-  JOIN loan_products p ON p.id=(SELECT product_id FROM loans WHERE id=s.loan_id)
-  CROSS JOIN LATERAL generate_series(s.due_date::timestamp,v_today::timestamp,INTERVAL '1 month') AS periods(penalty_period)
-  WHERE s.loan_id=v_loan_id AND s.installment_number>=3 AND s.status='overdue'
-    AND periods.penalty_period::date<v_today;
+  SELECT id INTO v_maturity_schedule_id FROM loan_repayment_schedule
+    WHERE loan_id=v_loan_id ORDER BY installment_number DESC LIMIT 1;
+  SELECT ROUND(8799798.04*p.late_penalty_rate/100,2) INTO v_monthly_penalty
+    FROM loans l JOIN loan_products p ON p.id=l.product_id WHERE l.id=v_loan_id;
 
-  INSERT INTO settings(key,value) VALUES (v_marker,'Jude paid first two installments interest-first; both overpayments reduced principal; penalties rebuilt only for unpaid installments.')
+  -- Jude's term ended in September. From October onward the monthly base is
+  -- the whole unpaid principal, not three separate installment principals.
+  INSERT INTO loan_charges (loan_id,charge_type,amount,paid_amount,status,reason,schedule_id,penalty_period,assessed_at)
+  SELECT v_loan_id,'Late payment penalty',v_monthly_penalty,0,'outstanding',
+    'Post-maturity monthly penalty: 5% of full remaining principal UGX 8,799,798.04',
+    v_maturity_schedule_id,periods.penalty_period,
+    ((periods.penalty_period::date+1)::timestamp AT TIME ZONE 'Africa/Kampala')
+  FROM generate_series(DATE '2026-10-13'::timestamp,v_today::timestamp,INTERVAL '1 month') AS periods(penalty_period)
+  WHERE periods.penalty_period::date<v_today;
+
+  INSERT INTO settings(key,value) VALUES (v_marker,'Jude paid first two installments interest-first; after September maturity, assessed 5% monthly on total remaining principal.')
     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=NOW();
 END
 $reconcile_jude$;

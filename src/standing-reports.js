@@ -612,14 +612,17 @@ function decorateScheduleRows(loan, scheduleRows, repaymentAmounts) {
   const todayKey = kampalaTodayKey();
   let repaymentCursor = 0;
   const rate = Number(loan.latePenaltyRate || 5);
+  const isMatured = Boolean(loan.dueDate && String(loan.dueDate).slice(0, 10) < todayKey);
   return scheduleRows.map((row) => {
     const isPaid = row.status === "paid";
-    const penaltyActive = isPastDueDate(row.dueDate, todayKey);
+    const penaltyActive = isMatured
+      ? Number(row.installment) === Number(loan.termMonths)
+      : isPastDueDate(row.dueDate, todayKey);
     const principal = Number(row.principal || 0);
     const interest = Number(row.interest || 0);
     const emi = roundMoney(principal + interest);
     const unpaidPrincipal = Math.max(0, principal - Number(row.principalPaid || 0) - Number(row.principalWaived || 0));
-    const assessed = roundMoney(unpaidPrincipal * (rate / 100));
+    const assessed = roundMoney((isMatured ? Number(loan.principalLeft || loan.balance || 0) : unpaidPrincipal) * (rate / 100));
     const rawPenalty = penaltyActive ? (Number(row.penalty || 0) || (!isPaid ? assessed : 0)) : 0;
     const schedulePaid = Number(row.paidAmount || 0);
     let amountPaid = schedulePaid;
@@ -655,7 +658,7 @@ async function loadActiveLoanReports() {
   const loans = (
     await query(
       `SELECT l.id, l.reference, l.amount::float AS amount, l.balance::float AS balance, l.status,
-              l.term_months AS "termMonths", l.created_at AS "requestedAt", l.disbursed_at AS "disbursedAt",
+              l.term_months AS "termMonths", l.due_date AS "dueDate", l.created_at AS "requestedAt", l.disbursed_at AS "disbursedAt",
               l.processing_fee::float AS "processingFee",
               m.id AS "memberId", m.full_name AS member, m.member_number AS "memberNumber",
               COALESCE(p.name, l.custom_product_name, 'Loan') AS product,
@@ -685,10 +688,13 @@ async function loadActiveLoanReports() {
               COALESCE((SELECT SUM(c.paid_amount) FROM loan_charges c
                 WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'),0)::float AS "penaltyPaid",
               CASE
-                WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
+                WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+                  AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date OR s.installment_number=l.term_months) THEN
                   COALESCE(NULLIF((SELECT ROUND(SUM(c.amount)::numeric,2) FROM loan_charges c
                     WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
                       AND c.status IN ('outstanding','partial','settled')
+                      AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+                        OR c.reason LIKE 'Post-maturity%' OR c.penalty_period <= l.due_date)
                     ),0),
                     CASE WHEN s.status<>'paid' THEN
                       ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)
@@ -698,8 +704,10 @@ async function loadActiveLoanReports() {
               END::float AS penalty,
               COALESCE((SELECT SUM(GREATEST(0,c.amount-c.paid_amount)) FROM loan_charges c
                 WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
-                  AND c.status IN ('outstanding','partial')),0)::float AS "penaltyOutstanding"
-       FROM loan_repayment_schedule s
+                  AND c.status IN ('outstanding','partial')
+                  AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+                    OR c.reason LIKE 'Post-maturity%' OR c.penalty_period <= l.due_date)),0)::float AS "penaltyOutstanding"
+       FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id
        WHERE s.loan_id = ANY($1::bigint[])
        ORDER BY s.loan_id, s.installment_number`,
       [ids]
@@ -719,11 +727,15 @@ async function loadActiveLoanReports() {
     await query(
       `SELECT c.loan_id AS "loanId",s.installment_number AS installment,
               c.penalty_period::text AS "penaltyPeriod",
-              SUM(c.amount)::float AS amount,SUM(c.paid_amount)::float AS "paidAmount"
+              SUM(c.amount)::float AS amount,SUM(c.paid_amount)::float AS "paidAmount",
+              BOOL_OR(c.reason LIKE 'Post-maturity%') AS "wholePrincipalBasis"
        FROM loan_charges c
        JOIN loan_repayment_schedule s ON s.id=c.schedule_id
+       JOIN loans l ON l.id=c.loan_id
        WHERE c.loan_id=ANY($1::bigint[]) AND c.charge_type='Late payment penalty'
          AND c.penalty_period IS NOT NULL
+         AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+           OR c.reason LIKE 'Post-maturity%' OR c.penalty_period <= l.due_date)
        GROUP BY c.loan_id,s.installment_number,c.penalty_period
        ORDER BY c.loan_id,c.penalty_period,s.installment_number`,
       [ids]
@@ -741,10 +753,11 @@ async function loadActiveLoanReports() {
       if (!cycle) {
         const assessedAt = new Date(`${period}T12:00:00Z`);
         assessedAt.setUTCDate(assessedAt.getUTCDate() + 1);
-        cycle = { assessedAt, installments: [], amount: 0, unpaid: 0 };
+        cycle = { assessedAt, installments: [], wholePrincipalBasis: false, amount: 0, unpaid: 0 };
         penaltyCycles.set(period, cycle);
       }
       cycle.installments.push(Number(charge.installment));
+      cycle.wholePrincipalBasis = cycle.wholePrincipalBasis || Boolean(charge.wholePrincipalBasis);
       cycle.amount = roundMoney(cycle.amount + Number(charge.amount || 0));
       cycle.unpaid = roundMoney(cycle.unpaid + Math.max(0, Number(charge.amount || 0) - Number(charge.paidAmount || 0)));
     }
@@ -1132,12 +1145,12 @@ function drawActiveLoanReports(doc, loans, label) {
       y += 16;
       y = drawMiniTable(doc, x0, y, [
         { w: 100, label: "Assessed date", align: "left" },
-        { w: 190, label: "Installments overdue", align: "left" },
+        { w: 190, label: "Penalty basis", align: "left" },
         { w: 120, label: "Penalty added", align: "right", bold: true },
         { w: 120, label: "Still unpaid", align: "right" },
       ], loan.penaltyCycles.map((cycle) => [
         formatDay(cycle.assessedAt),
-        cycle.installments.map((number) => `#${number}`).join(", "),
+        cycle.wholePrincipalBasis ? "Whole remaining principal" : cycle.installments.map((number) => `Installment #${number}`).join(", "),
         moneyExact(cycle.amount),
         moneyExact(cycle.unpaid),
       ]), { header: BLUE });

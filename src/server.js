@@ -3571,6 +3571,27 @@ async function firstMonthInterestRemaining(client,loanId){
   return Number(row?.remaining||0);
 }
 async function assessOverdueLoanPenalties(client,loanId){
+  const mature=(await client.query(`SELECT (l.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date) AS matured
+    FROM loans l WHERE l.id=$1`,[loanId])).rows[0]?.matured;
+  if(mature){
+    // After the contractual term, each missed monthly cycle is 5% of the
+    // whole remaining principal. Keep the charge on the final schedule row
+    // so existing schedule and report readers include it in their totals.
+    await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
+      SELECT l.id,'Late payment penalty',
+        ROUND(GREATEST(COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0))
+          FROM loan_repayment_schedule s WHERE s.loan_id=l.id),l.balance,0),0)*p.late_penalty_rate/100,2),
+        'outstanding','Post-maturity monthly penalty: 5% of whole remaining principal',last_schedule.id,periods.penalty_period
+      FROM loans l JOIN loan_products p ON p.id=l.product_id
+      JOIN LATERAL (SELECT s.id FROM loan_repayment_schedule s WHERE s.loan_id=l.id ORDER BY s.installment_number DESC LIMIT 1) last_schedule ON true
+      CROSS JOIN LATERAL generate_series(l.due_date::timestamp+INTERVAL '1 month',
+        (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date::timestamp,INTERVAL '1 month') AS periods(penalty_period)
+      WHERE l.id=$1 AND l.status IN ('active','overdue')
+        AND periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+      ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
+        WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`,[loanId]);
+    return;
+  }
   await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
     SELECT s.loan_id,'Late payment penalty',ROUND(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*p.late_penalty_rate/100,2),'outstanding',
       'Monthly 5% penalty assessed after the installment due date',s.id,periods.penalty_period
@@ -3585,6 +3606,7 @@ async function assessOverdueLoanPenalties(client,loanId){
     WHERE s.loan_id=$1
       AND periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
       AND l.status IN ('active','overdue')
+      AND l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
       AND s.status<>'paid' AND s.paid_amount<s.total_due
     ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
       WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`,[loanId]);
@@ -6085,27 +6107,33 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
       s.principal_waived::float AS "principalWaived",s.interest_waived::float AS "interestWaived",
       s.paid_at AS "paidAt",s.status,
       CASE
-        WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
+        WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+          AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date OR s.installment_number=(SELECT MAX(sx.installment_number) FROM loan_repayment_schedule sx WHERE sx.loan_id=s.loan_id)) THEN
           COALESCE(NULLIF((SELECT ROUND(SUM(c.amount)::numeric,2) FROM loan_charges c
             WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
-              AND c.status IN ('outstanding','partial','settled')),0),
+              AND c.status IN ('outstanding','partial','settled')
+              AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+                OR c.reason LIKE 'Post-maturity%' OR c.penalty_period <= l.due_date)),0),
             CASE WHEN s.status<>'paid' THEN
               ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
             ELSE 0 END)
         ELSE 0
       END::float AS "penalty",
       CASE
-        WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date THEN
+        WHEN s.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+          AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date OR s.installment_number=(SELECT MAX(sx.installment_number) FROM loan_repayment_schedule sx WHERE sx.loan_id=s.loan_id)) THEN
           COALESCE((SELECT ROUND(SUM(GREATEST(0,c.amount-c.paid_amount))::numeric,2) FROM loan_charges c
             WHERE c.schedule_id=s.id AND c.charge_type='Late payment penalty'
               AND c.status IN ('outstanding','partial')
+              AND (l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+                OR c.reason LIKE 'Post-maturity%' OR c.penalty_period <= l.due_date)
             ),
             CASE WHEN s.status<>'paid' THEN
               ROUND((GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*(SELECT p.late_penalty_rate FROM loans lx JOIN loan_products p ON p.id=lx.product_id WHERE lx.id=s.loan_id)/100.0)::numeric,2)
             ELSE 0 END)
         ELSE 0
       END::float AS "penaltyOutstanding"
-      FROM loan_repayment_schedule s WHERE s.loan_id=$1 ORDER BY s.installment_number`,[loan.id]),
+      FROM loan_repayment_schedule s JOIN loans l ON l.id=s.loan_id WHERE s.loan_id=$1 ORDER BY s.installment_number`,[loan.id]),
     query(`SELECT id,reference,method,amount::float,created_at AS "createdAt",notes
       FROM transactions
       WHERE loan_id=$1 AND type='Loan repayment' AND status='completed'
@@ -6135,12 +6163,14 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
   const scheduleRows=schedule.rows.map((row)=>{
     const isPaid=row.status==="paid";
     // Late payments retain their assessed monthly penalties after the installment is paid.
-    const penaltyActive=isPastDueDate(row.dueDate,todayKey);
+    const matured=String(loan.due_date||"").slice(0,10)<todayKey;
+    const isFinalInstallment=Number(row.installment)===Number(loan.term_months);
+    const penaltyActive=matured?isFinalInstallment:isPastDueDate(row.dueDate,todayKey);
     const principal=Number(row.principal||0);
     const interest=Number(row.interest||0);
     const emi=roundMoney(principal+interest);
     const rate=Number(loan.late_penalty_rate||5);
-    const assessed=roundMoney(principal*(rate/100));
+    const assessed=roundMoney((matured?Number(loan.balance||0):principal)*(rate/100));
     const rawPenalty=penaltyActive?(Number(row.penalty||0)||(!isPaid?assessed:0)):0;
     const rawOutstanding=penaltyActive?(Number(row.penaltyOutstanding||0)||(!isPaid?assessed:0)):0;
     const schedulePaid=Number(row.paidAmount||0);
@@ -7548,7 +7578,7 @@ async function runScheduledMaintenance() {
           SELECT 1 FROM loan_repayment_schedule s
           WHERE s.loan_id=loans.id AND s.status='overdue'
         )`);
-    // Assess 5% for every missed monthly period, starting the day after each installment due date.
+    // Before maturity, assess 5% on each overdue installment's remaining principal.
     await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
       SELECT s.loan_id,'Late payment penalty',ROUND(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0)*p.late_penalty_rate/100,2),'outstanding',
         'Monthly 5% penalty on a missed installment; assessed after the monthly due date',s.id,periods.penalty_period
@@ -7562,7 +7592,23 @@ async function runScheduledMaintenance() {
       ) AS periods(penalty_period)
       WHERE periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
         AND l.status IN ('active','overdue','completed','closed')
+        AND l.due_date >= (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
         AND s.status <> 'paid' AND s.paid_amount < s.total_due
+      ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
+        WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`);
+    // Once a loan passes its final due date, assess each post-maturity cycle
+    // on the whole remaining principal instead of individual installments.
+    await client.query(`INSERT INTO loan_charges (loan_id,charge_type,amount,status,reason,schedule_id,penalty_period)
+      SELECT l.id,'Late payment penalty',
+        ROUND(GREATEST(COALESCE((SELECT SUM(GREATEST(s.principal-COALESCE(s.principal_paid,0)-COALESCE(s.principal_waived,0),0))
+          FROM loan_repayment_schedule s WHERE s.loan_id=l.id),l.balance,0),0)*p.late_penalty_rate/100,2),
+        'outstanding','Post-maturity monthly penalty: 5% of whole remaining principal',last_schedule.id,periods.penalty_period
+      FROM loans l JOIN loan_products p ON p.id=l.product_id
+      JOIN LATERAL (SELECT s.id FROM loan_repayment_schedule s WHERE s.loan_id=l.id ORDER BY s.installment_number DESC LIMIT 1) last_schedule ON true
+      CROSS JOIN LATERAL generate_series(l.due_date::timestamp+INTERVAL '1 month',
+        (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date::timestamp,INTERVAL '1 month') AS periods(penalty_period)
+      WHERE l.status IN ('active','overdue') AND l.due_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
+        AND periods.penalty_period::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date
       ON CONFLICT (loan_id,schedule_id,penalty_period,charge_type)
         WHERE charge_type='Late payment penalty' AND schedule_id IS NOT NULL AND penalty_period IS NOT NULL DO NOTHING`);
     await client.query(`WITH mary AS (
