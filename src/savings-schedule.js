@@ -1,6 +1,6 @@
 "use strict";
 /**
- * Monthly savings schedule shared by the member dashboard and the monthly welfare charge.
+ * Monthly savings schedule shared by the member dashboard.
  * Every member is expected to hold the benchmark (UGX 9,900,000 in savings) at the end of
  * October 2026 (UGX 9,100,000 at the end of August: UGX 400,000 savings a month). Every month
  * after that adds UGX 400,000 savings. Welfare is recorded separately and is not part of this
@@ -134,125 +134,6 @@ async function loadMemberSchedule(memberId, runner = { query }) {
   });
 }
 
-/**
- * When a member's savings already cover the whole current month, take that month's
- * welfare from their savings so they are not skipped for making no new deposit.
- */
-function isVicentName(name) {
-  return /vicent|vincent/i.test(name || "") && /gumisiriza/i.test(name || "");
-}
-
-async function chargeWelfareFromCoveredSavings(client) {
-  const today = (await client.query(`SELECT
-    (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AS day,
-    EXTRACT(DAY FROM (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date)::int AS dayOfMonth`)).rows[0];
-  if (Number(today?.dayOfMonth) !== 1) return [];
-  const settings = await loadScheduleSettings(client);
-  const period = monthKey(settings.currentMonth);
-  const monthlyWelfare = 25000;
-  const recorder = (await client.query(`SELECT id FROM users WHERE active=true
-    ORDER BY CASE role WHEN 'Finance Officer' THEN 1 WHEN 'System Admin' THEN 2 WHEN 'Welfare Officer' THEN 3 ELSE 4 END, id LIMIT 1`)).rows[0];
-  if (!recorder) return [];
-  const candidates = (await client.query(`SELECT m.id, m.full_name AS name, m.savings_balance::float AS savings,
-      to_char(m.joined_at,'YYYY-MM') AS "joinMonth", ${WELFARE_SINCE_BENCHMARK_SQL} AS "welfareSinceBenchmark"
-    FROM members m
-    WHERE m.deleted_at IS NULL AND m.status='active'
-      AND NOT EXISTS (SELECT 1 FROM welfare_contributions c
-        WHERE c.member_id=m.id AND c.status IN ('verified','completed','recorded') AND c.amount>0
-          AND c.contribution_type NOT ILIKE '%standing%' AND COALESCE(c.reference,'') NOT LIKE 'WEL-STANDING-%'
-          AND (c.period=$2 OR to_char(c.contribution_date,'YYYY-MM')=$2))
-    FOR UPDATE OF m`, [settings.benchmarkDate, period])).rows;
-  const charged = [];
-  for (const member of candidates) {
-    if (Number(member.savings) < monthlyWelfare) continue;
-    const reference = `WCON-AUTO-${period}-${member.id}`;
-    await client.query("SAVEPOINT auto_welfare");
-    try {
-      await client.query(`INSERT INTO welfare_contributions
-        (reference,member_id,contribution_type,period,expected_amount,amount,payment_method,receipt_number,status,
-         contribution_date,recorded_by,verified_by,verified_at,verification_comment)
-        VALUES ($1,$2,'Monthly Welfare Contribution',$3,$4,$4,'Savings surplus',$5,'verified',
-          (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,$6,$6,NOW(),$7)`,
-        [reference, member.id, period, monthlyWelfare, `WRCPT-AUTO-${period}-${member.id}`, recorder.id,
-          `Taken automatically from savings at the start of ${monthLabel(settings.currentMonth)} so a later 425,000 deposit stays in savings`]);
-      await client.query("UPDATE members SET savings_balance=savings_balance-$1 WHERE id=$2", [monthlyWelfare, member.id]);
-      await client.query(`INSERT INTO settings (key,value) VALUES ('welfareFundBalance',$1)
-        ON CONFLICT (key) DO UPDATE SET value=(COALESCE(NULLIF(settings.value,''),'0')::numeric+$2)::text, updated_at=NOW()`,
-        [String(monthlyWelfare), monthlyWelfare]);
-      await client.query("RELEASE SAVEPOINT auto_welfare");
-      charged.push({ memberId: member.id, name: member.name, period, amount: monthlyWelfare });
-    } catch (error) {
-      await client.query("ROLLBACK TO SAVEPOINT auto_welfare");
-      if (error.code !== "23505") throw error;
-    }
-  }
-  return charged;
-}
-
-function previousMonthKey(currentYYYYMM) {
-  const i = monthIndex(currentYYYYMM) - 1;
-  return monthKey(i);
-}
-
-async function catchUpWelfareFromSavings(client) {
-  const settings = await loadScheduleSettings(client);
-  const kampala = (await client.query(`SELECT to_char((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,'YYYY-MM') AS current`)).rows[0];
-  const through = previousMonthKey(kampala.current);
-  const throughIndex = monthIndex(through);
-  const recorder = (await client.query(`SELECT id FROM users WHERE active=true
-    ORDER BY CASE role WHEN 'Finance Officer' THEN 1 WHEN 'System Admin' THEN 2 WHEN 'Welfare Officer' THEN 3 ELSE 4 END, id LIMIT 1`)).rows[0];
-  if (!recorder) return [];
-  const members = (await client.query(`SELECT m.id, m.full_name AS name, m.savings_balance::float AS savings,
-      to_char(GREATEST(m.joined_at,'2024-06-01'::date),'YYYY-MM') AS "startMonth"
-    FROM members m
-    WHERE m.deleted_at IS NULL AND m.status='active'
-    FOR UPDATE OF m`)).rows;
-  const posted = [];
-  for (const member of members) {
-    const start = monthIndex(isVicentName(member.name) ? "2026-07" : (member.startMonth || "2024-06"));
-    const standingCover = Number((await client.query(`SELECT COALESCE(SUM(amount),0)::float AS paid FROM welfare_contributions
-      WHERE member_id=$1 AND status IN ('verified','completed','recorded') AND amount>0
-        AND (contribution_type ILIKE '%standing%' OR COALESCE(reference,'') LIKE 'WEL-STANDING-%')`,
-      [member.id])).rows[0]?.paid || 0);
-    const standingMonths = Math.floor((standingCover + 0.5) / settings.welfareAmount);
-    for (let i = start; i <= throughIndex; i++) {
-      const period = monthKey(i);
-      if ((i - start) < standingMonths) continue;
-      const monthPaid = Number((await client.query(`SELECT COALESCE(SUM(amount),0)::float AS paid FROM welfare_contributions
-        WHERE member_id=$1 AND status IN ('verified','completed','recorded') AND amount>0
-          AND contribution_type NOT ILIKE '%standing%' AND COALESCE(reference,'') NOT LIKE 'WEL-STANDING-%'
-          AND (period=$2 OR to_char(contribution_date,'YYYY-MM')=$2)`, [member.id, period])).rows[0]?.paid || 0);
-      if (monthPaid + 0.5 >= settings.welfareAmount) continue;
-      const due = settings.welfareAmount - monthPaid;
-      const take = Math.min(due, Number(member.savings || 0));
-      if (take < 1) continue;
-      const reference = `WCON-CATCHUP-${period}-${member.id}`;
-      await client.query("SAVEPOINT welfare_catchup");
-      try {
-        await client.query(`INSERT INTO welfare_contributions
-          (reference,member_id,contribution_type,period,expected_amount,amount,payment_method,receipt_number,status,
-           contribution_date,recorded_by,verified_by,verified_at,verification_comment)
-          VALUES ($1,$2,'Monthly Welfare Contribution',$3,$4,$5,'Savings catch-up',$6,'verified',
-            (date_trunc('month',$7::date)+INTERVAL '1 month - 1 day')::date,$8,$8,NOW(),$9)`,
-          [reference, member.id, period, settings.welfareAmount, take, `WRCPT-CATCHUP-${period}-${member.id}`,
-            `${period}-01`, recorder.id,
-            `Catch-up from savings so welfare standing is current through ${monthLabel(throughIndex)}`]);
-        await client.query("UPDATE members SET savings_balance=savings_balance-$1 WHERE id=$2", [take, member.id]);
-        member.savings = Number(member.savings) - take;
-        await client.query(`INSERT INTO settings (key,value) VALUES ('welfareFundBalance',$1)
-          ON CONFLICT (key) DO UPDATE SET value=(COALESCE(NULLIF(settings.value,''),'0')::numeric+$2)::text, updated_at=NOW()`,
-          [String(take), take]);
-        await client.query("RELEASE SAVEPOINT welfare_catchup");
-        posted.push({ memberId: member.id, name: member.name, period, amount: take });
-      } catch (error) {
-        await client.query("ROLLBACK TO SAVEPOINT welfare_catchup");
-        if (error.code !== "23505") throw error;
-      }
-    }
-  }
-  return posted;
-}
-
 module.exports = {
   monthIndex,
   monthLabel,
@@ -261,5 +142,4 @@ module.exports = {
   expectedAtEndOf,
   buildSchedule,
   loadMemberSchedule,
-  chargeWelfareFromCoveredSavings,
 };

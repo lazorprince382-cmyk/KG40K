@@ -22,8 +22,8 @@ const {
   allocateGuarantorPledges
 } = require("./loan-security");
 const { getRunningLoan, getSavingsTargetStatus, getGuarantorEligibility } = require("./loan-eligibility");
-const { loadWelfareStanding, loadWelfareMonth, enforceOneMonthlyWelfareCharge } = require("./welfare-standing");
-const { chargeWelfareFromCoveredSavings, loadMemberSchedule, loadScheduleSettings, buildSchedule, monthIndex, monthKey, monthLabel } = require("./savings-schedule");
+const { loadWelfareStanding, loadWelfareMonth } = require("./welfare-standing");
+const { loadMemberSchedule, loadScheduleSettings, buildSchedule, monthIndex, monthKey, monthLabel } = require("./savings-schedule");
   const { buildStandingPdf, parseMemberId, loadReportMember } = require("./standing-reports");
 const { isHostingFeeCategory, loadHostingFeeStanding, paymentCycleId, startHostingCycleForMeeting, recordBanumbaOctober30Meeting, chargeBanumbaHostingFromSavings } = require("./hosting-fees");
 const { isComputerTechnician, applyJudeOctoberSurplusToShares, applyRalphShareCapital40000, pinLiveUapBalance, clearBogusUapStatementProfit, applyUapSeptOctBooks, registerTechnicianApi } = require("./technician-ops");
@@ -2238,7 +2238,7 @@ app.get("/api/finance/command-center",auth,requireFinance("view"),asyncRoute(asy
     membersPaid:welfareMonth.membersPaid,
     payers:welfareMonth.rows,
     heldOnCentenary:true,
-    note:"One UGX 25,000 welfare contribution may be taken from savings on the first day of each month. Past unpaid months are not caught up automatically."
+    note:"Monthly welfare deductions are manual. An authorized officer selects a month and deducts UGX 25,000 from each member’s savings. No savings are deducted automatically."
   };
   const welfareStanding=await loadWelfareStanding();
   const displayBank=historicalPeriod
@@ -4415,6 +4415,67 @@ app.get("/api/welfare/command-center",auth,requireWelfare("view"),asyncRoute(asy
     access:{authorityLevel:req.welfareAccess.authority_level,canCreate:Boolean(req.welfareAccess.can_create),
       canEdit:Boolean(req.welfareAccess.can_edit),canApprove:Boolean(req.welfareAccess.can_approve)}
   });
+}));
+app.get("/api/welfare/monthly",auth,requireWelfare("view"),asyncRoute(async(req,res)=>{
+  const current=(await one(`SELECT to_char((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,'YYYY-MM') AS period`)).period;
+  const period=String(req.query.period||current).slice(0,7);
+  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(period)||period<"2024-06"||period>current)
+    return res.status(400).json({error:"Choose a month from June 2024 through the current month"});
+  const perMember=25000;
+  const members=(await query(`SELECT m.id AS "memberId",m.member_number AS "memberNumber",m.full_name AS member,
+      m.savings_balance::float AS "savingsBalance",COALESCE(monthly.amount,0)::float AS "monthRecorded",
+      monthly.reference AS "monthReference",monthly.payment_method AS "paymentMethod",
+      monthly.contribution_date::text AS "contributionDate"
+    FROM members m
+    LEFT JOIN LATERAL (
+      SELECT SUM(c.amount) AS amount,MAX(c.reference) AS reference,MAX(c.payment_method) AS payment_method,
+        MAX(c.contribution_date) AS contribution_date
+      FROM welfare_contributions c
+      WHERE c.member_id=m.id AND c.status IN ('verified','completed','recorded') AND c.amount>0
+        AND c.contribution_type NOT ILIKE '%standing%' AND COALESCE(c.reference,'') NOT LIKE 'WEL-STANDING-%'
+        AND (c.period=$1 OR to_char(c.contribution_date,'YYYY-MM')=$1)
+    ) monthly ON true
+    WHERE m.deleted_at IS NULL ORDER BY m.full_name,m.id`,[period])).rows;
+  res.json({period,perMember,members,access:req.welfareAccess});
+}));
+app.post("/api/welfare/monthly/:memberId/deduct",auth,asyncRoute(async(req,res)=>{
+  const access=await departmentPermission(req.user,"welfare","create");
+  if(!access&&!['Executive Officer','System Admin'].includes(req.user.role))
+    return res.status(403).json({error:"Your Welfare assignment does not allow monthly deductions"});
+  const memberId=Number(req.params.memberId),period=String(req.body.period||"").slice(0,7);
+  if(!Number.isSafeInteger(memberId)||memberId<1)return res.status(400).json({error:"Choose a valid member"});
+  if(!/^\d{4}-(0[1-9]|1[0-2])$/.test(period))return res.status(400).json({error:"Choose a valid welfare month"});
+  const current=(await one(`SELECT to_char((CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,'YYYY-MM') AS period`)).period;
+  if(period<"2024-06"||period>current)return res.status(400).json({error:"Choose a month from June 2024 through the current month"});
+  const result=await transaction(async client=>{
+    const member=(await client.query(`SELECT id,member_number,full_name,savings_balance::numeric AS savings
+      FROM members WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,[memberId])).rows[0];
+    if(!member){const error=new Error("Member not found");error.status=404;throw error;}
+    const existing=(await client.query(`SELECT id FROM welfare_contributions
+      WHERE member_id=$1 AND status IN ('verified','completed','recorded') AND amount>0
+        AND contribution_type NOT ILIKE '%standing%' AND COALESCE(reference,'') NOT LIKE 'WEL-STANDING-%'
+        AND (period=$2 OR to_char(contribution_date,'YYYY-MM')=$2) LIMIT 1`,[memberId,period])).rows[0];
+    if(existing){const error=new Error(`${member.full_name} already has welfare recorded for ${period}`);error.status=409;throw error;}
+    const before=Number(member.savings);
+    if(before<25000){const error=new Error(`${member.full_name} has ${Math.round(before).toLocaleString()} savings; UGX 25,000 is required`);error.status=400;throw error;}
+    const referenceCode=`WCON-MANUAL-${period}-${memberId}`;
+    const receipt=`WRCPT-MANUAL-${period}-${memberId}`;
+    await client.query(`INSERT INTO welfare_contributions
+      (reference,member_id,contribution_type,period,expected_amount,amount,payment_method,receipt_number,status,
+       contribution_date,recorded_by,verified_by,verified_at,verification_comment)
+      VALUES ($1,$2,'Monthly Welfare Contribution',$3,25000,25000,'Manual savings deduction',$4,'verified',
+        ($3||'-01')::date,$5,$5,NOW(),$6)`,[referenceCode,memberId,period,receipt,req.user.id,
+        `Manually deducted UGX 25,000 from savings by ${req.user.full_name||req.user.email||'authorized officer'}`]);
+    const balance=(await client.query(`UPDATE members SET savings_balance=savings_balance-25000
+      WHERE id=$1 AND savings_balance>=25000 RETURNING savings_balance::float AS savings`,[memberId])).rows[0];
+    if(!balance){const error=new Error("Savings changed before the deduction could be posted. Refresh and try again.");error.status=409;throw error;}
+    await client.query(`INSERT INTO settings(key,value) VALUES ('welfareFundBalance','25000')
+      ON CONFLICT(key) DO UPDATE SET value=(COALESCE(NULLIF(settings.value,''),'0')::numeric+25000)::text,updated_at=NOW()`);
+    return {memberId,member:member.full_name,period,amount:25000,savingsBefore:before,savingsAfter:balance.savings,reference:referenceCode};
+  });
+  await audit({userId:req.user.id,action:"WELFARE_MONTHLY_SAVINGS_DEDUCTED",entityType:"member",entityId:String(memberId),
+    details:`${result.member}: UGX 25,000 for ${period}; savings ${result.savingsBefore} to ${result.savingsAfter}`,...metadata(req)});
+  res.status(201).json(result);
 }));
 async function loadPostedWelfareTypes(){
   const raw=(await one("SELECT value FROM settings WHERE key='welfareContributionTypes'"))?.value;
@@ -7497,11 +7558,6 @@ async function runScheduledMaintenance() {
     if(hostPays)console.log(`Banumba hosting from savings: ${hostPays}`);
   }catch(error){console.error("Banumba hosting from savings failed:",error.message);}
   await transaction(async client=>{await accrueUnitTrustInterest(client);});
-  await transaction(async client=>{
-    await enforceOneMonthlyWelfareCharge(client);
-    const charged=await chargeWelfareFromCoveredSavings(client);
-    if(charged.length)console.log(`Monthly welfare taken from savings: ${charged.map(x=>`${x.name} (${x.period})`).join(", ")}`);
-  });
   await transaction(async client=>{
     const duplicates=await removeDuplicateBabiryeRepayment(client);
     if(duplicates.length)console.log(`Duplicate Babirye loan repayment removed: ${duplicates.join(", ")}`);

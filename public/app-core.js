@@ -106,7 +106,7 @@ Object.assign(pageMeta,{
   "investment-search":["Investment search","Search results"]
 });
 
-let state = { user: null, role: null, page: "dashboard", permissions: [], members: [], transactions: [], loans: [], withdrawals: [], audit: [], products: [], settings: {}, announcements: [], notifications: [], execHealthHidden:false, execHealthPickerOpen:false, execHealthVisible:null };
+let state = { user: null, role: null, page: "dashboard", permissions: [], members: [], transactions: [], loans: [], withdrawals: [], audit: [], products: [], settings: {}, announcements: [], notifications: [], execHealthHidden:false, execHealthPickerOpen:false, execHealthVisible:null, welfareDepartmentTab:"overview", welfareMonthlyPeriod:null, welfareMonthly:null };
 function loadExecHealthVisible(){
   try{
     const raw=localStorage.getItem("kg40k_exec_health");
@@ -1076,7 +1076,7 @@ function metric(label, value, icon, note, style = "") {
 }
 
 const departmentModules = {
-  welfare:["Welfare contributions","Assistance requests","Case review","Benefit approvals","Disbursement","Welfare reports"],
+  welfare:["Monthly welfare","Welfare contributions","Assistance requests","Case review","Benefit approvals","Disbursement","Welfare reports"],
   investment:["Projects","Member participation","Capital raised","Performance","Returns","Assets"],
   finance:["Income & expenditure","Budgets","Member contributions","Payment verification","Financial statements","Department reports"],
   legal:["Contracts","Legal cases","Statutory records","Policy review","Disputes","Legal compliance"],
@@ -1281,6 +1281,46 @@ function executiveDepartmentsView() {
     return `<article class="exec-department-card"><div class="exec-dept-title"><span class="${m[0]==="finance"?"green":m[0]==="credits"?"blue":m[0]==="investment"?"violet":m[0]==="welfare"?"orange":m[0]==="legal"?"red":m[0]==="audit"?"teal":m[0]==="supervisory"?"amber":"blue"}">${icons[departmentIcon(m[0])]}</span><div><h3>${m[1]}</h3><p>${m[2]}</p></div></div>${metrics.length?`<div class="exec-dept-values"><div>${metrics.map(([label,value])=>`<small>${label}</small><strong>${value}</strong>`).join("")}</div></div>`:""}<div class="exec-dept-actions">${auditOnly?"":`<button type="button" data-executive-page="${m[7]}">View summary <b>&gt;</b></button>`}${m[8]?`<button type="button" class="primary" data-executive-workspace="${m[8]}">Open desk <b>&gt;</b></button>`:""}</div></article>`;
   }).join("")}</div>`;
 }
+function welfareCurrentPeriod(){return new Date().toLocaleDateString("en-CA",{timeZone:"Africa/Kampala"}).slice(0,7);}
+function welfareMonthOptions(selected){
+  const current=welfareCurrentPeriod(),start="2024-06",options=[];
+  let [year,month]=start.split("-").map(Number);const [endYear,endMonth]=current.split("-").map(Number);
+  while(year<endYear||(year===endYear&&month<=endMonth)){
+    const key=`${year}-${String(month).padStart(2,"0")}`;
+    const label=new Date(Date.UTC(year,month-1,1)).toLocaleDateString("en-GB",{month:"long",year:"numeric",timeZone:"UTC"});
+    options.push(`<option value="${key}" ${key===selected?"selected":""}>${label}</option>`);
+    if(++month>12){month=1;year++;}
+  }
+  return options.reverse().join("");
+}
+function welfareTabs(active){
+  return `<div class="module-actions" style="margin:0 0 14px"><button type="button" class="button ${active==="overview"?"primary":"secondary"}" data-welfare-department-tab="overview">Overview</button><button type="button" class="button ${active==="monthly"?"primary":"secondary"}" data-welfare-department-tab="monthly">Monthly welfare</button></div>`;
+}
+function monthlyWelfareContent(){
+  const data=state.welfareMonthly,period=state.welfareMonthlyPeriod||welfareCurrentPeriod();
+  if(!data)return `<section class="exec-panel"><div class="exec-panel-head"><div><h3>Monthly welfare</h3><p>Select a month to review savings and manually deduct UGX 25,000 per member.</p></div></div><div class="exec-empty">Loading monthly welfare member list…</div></section>`;
+  const canDeduct=state.role==="Executive Officer"||state.role==="System Admin"||Boolean(state.welfare?.access?.canCreate);
+  const members=data.members||[],completed=members.filter(m=>Number(m.monthRecorded||0)>0).length;
+  return `<section class="exec-panel">
+    <div class="exec-panel-head"><div><h3>Monthly welfare</h3><p>${escapeHtml(data.period)} · ${money(data.perMember)} per member · ${completed} already recorded · ${members.length-completed} remaining</p></div><label class="field" style="margin:0;min-width:190px"><span>Welfare month</span><select data-welfare-month-select>${welfareMonthOptions(period)}</select></label></div>
+    <p class="page-subtitle">Each action deducts UGX 25,000 from the member’s current savings and records it once for the selected month. Nothing is deducted until you press the button.</p>
+    <div class="table-scroll"><table><thead><tr><th>Member</th><th>Member number</th><th>Current savings</th><th>Month recorded</th><th>Savings after deduction</th><th>Action</th></tr></thead><tbody>${members.map(member=>{
+      const recorded=Number(member.monthRecorded||0)>0,savings=Number(member.savingsBalance||0),canCover=savings>=Number(data.perMember||25000);
+      return `<tr><td><strong>${escapeHtml(member.member)}</strong></td><td>${escapeHtml(member.memberNumber||"—")}</td><td>${money(savings)}</td><td>${recorded?`${money(member.monthRecorded)} <span class="status active">Recorded</span>`:"—"}</td><td>${recorded?money(savings):"—"}</td><td>${recorded?`<span class="status active">Already recorded</span>`:canDeduct&&canCover?`<button type="button" class="button primary small" data-welfare-manual-deduct="${member.memberId}" data-member-name="${escapeHtml(member.member)}" data-savings="${savings}">Deduct UGX 25,000</button>`:canDeduct?`<span class="status pending">Insufficient savings</span>`:`<span class="page-subtitle">View only</span>`}</td></tr>`;
+    }).join("")||`<tr><td colspan="6">No members found.</td></tr>`}</tbody></table></div>
+  </section>`;
+}
+function welfareOfficerDashboardView(){
+  const welfare=state.welfare||{},stats=welfare.stats||{},active=state.welfareDepartmentTab||"overview";
+  const body=active==="monthly"?monthlyWelfareContent():`<div class="exec-module-metrics">${executiveModuleMetric("Current welfare standing",money(stats.remainingStanding||stats.remainingBalance||0),"green")}${executiveModuleMetric("This month recorded",money(stats.contributionsMonth||0),"blue")}${executiveModuleMetric("Members in arrears",stats.membersInArrears||0,"orange")}</div>
+    <section class="exec-panel"><div class="exec-panel-head"><div><h3>Welfare department activity</h3><p>Assistance requests and contributions</p></div></div>${(welfare.requests||[]).slice(0,8).map(row=>`<div class="setting-row"><div class="setting-copy"><strong>${escapeHtml(row.member)} · ${escapeHtml(row.category)}</strong><span>${escapeHtml(row.reference)} · ${money(row.amount)}</span></div>${status(row.status)}</div>`).join("")||`<div class="exec-empty">No welfare requests recorded.</div>`}</section>`;
+  return `${welfareTabs(active)}${body}`;
+}
+async function loadMonthlyWelfare(period=welfareCurrentPeriod()){
+  state.welfareMonthlyPeriod=period;state.welfareMonthly=null;render();
+  try{state.welfareMonthly=await api(`/api/welfare/monthly?period=${encodeURIComponent(period)}`);render();}
+  catch(error){state.welfareMonthly=null;render();toast(error.message||"Could not load monthly welfare.");}
+}
 function executiveModuleView(module) {
   const e=state.executive;
   if(module==="finance") return executiveFinanceSummary(e);
@@ -1326,7 +1366,7 @@ function executiveModuleView(module) {
     const body=`<div class="exec-module-metrics">${metrics.join("")}</div>
       ${executiveRecordTable(`Welfare standing since June 2024 (${standing.membersContributing||standingList.length} members)`,["Member","Number","Welfare","Current balance","Since"],standingRows)}
       ${executiveRecordTable("Welfare assistance history",["Reference","Member","Request","Amount","Status"],(e.welfareRequests||[]).map(x=>[x.reference,x.member,x.requestType,money(x.amount),status(x.status)]))}`;
-    return welfareStandingReveal("executive","Welfare overview","",body,open);
+    return `${welfareTabs(state.welfareDepartmentTab||"overview")}${(state.welfareDepartmentTab||"overview")==="monthly"?monthlyWelfareContent():welfareStandingReveal("executive","Welfare overview","",body,open)}`;
   }
   if(["legal","audit","supervisory"].includes(module)) {
     const rows=e.governance.filter(x=>module==="legal"?x.departmentCode==="legal":x.departmentCode==="supervisory"&&(module==="audit"?x.recordType==="audit":true));
@@ -1799,7 +1839,7 @@ function financeWelfareProgressWidget(f){
     ||`<tr><td colspan="5"><div class="member-empty">No new-member welfare rows yet.</div></td></tr>`;
   return `<section class="finance-panel finance-subscription-progress">
     <div class="finance-subscription-bar">
-      <div class="finance-panel-head"><div><h3>Monthly welfare contributions</h3><p>${escapeHtml(w.periodLabel||"This month")} · ${money(w.perMember)} recorded separately from savings · ${(w.dueMembers||[]).length} still to record</p></div><strong>${percent}%</strong></div>
+      <div class="finance-panel-head"><div><h3>Monthly welfare contributions</h3><p>${escapeHtml(w.periodLabel||"This month")} · ${money(w.perMember)} available for manual deduction from savings · ${(w.dueMembers||[]).length} not yet recorded</p></div><strong>${percent}%</strong></div>
       <div class="finance-subscription-track"><em style="width:${percent}%"></em></div>
       <div class="finance-subscription-meta"><span>${money(w.collected)} collected</span><span>${money(w.expected)} expected</span><span>${w.membersPaid||0} of ${w.activeMembers||0} members</span></div>
     </div>
@@ -1838,7 +1878,7 @@ async function reviewFinanceSavings(id,decision){
 }
 async function deleteFinanceSavings(id){
   if(!financeCanDeleteSavings())return toast("You cannot delete this request.");
-  if(!await confirmDialog("Delete this request? It will be removed from Finance approvals and from the member's requests. If it was already approved, the Centenary receipt, savings and any welfare taken from that receipt will be reversed."))return;
+  if(!await confirmDialog("Delete this request? It will be removed from Finance approvals and from the member's requests. If already approved, its Centenary receipt and savings deposit will be reversed."))return;
   try{
     const result=await api(`/api/finance/savings/${id}`,{method:"DELETE"});
     closeModal();
@@ -2037,7 +2077,7 @@ function financeBankView() {
   const welfareLabel=f.cashPosition?.welfareMonthLabel||f.welfareProgress?.periodLabel||"This month";
   const centenaryRows=(f.entries||[]).filter(x=>x.entryType==="income"&&["completed","approved"].includes(x.status)&&/member\s*savings/i.test(x.category||"")).slice(0,12);
   return `${canEdit&&!historical?`<div class="module-actions" style="margin-bottom:14px"><button class="button primary" data-finance-modal="transfer-uap">${icons.arrowUp||icons.wallet}Transfer to UAP</button><button class="button secondary" data-finance-modal="withdraw-uap">${icons.withdraw}Withdraw from UAP</button><button class="button secondary" data-finance-page="finance-unit-trust">${icons.reports}Open UAP</button></div>`:`<div class="module-actions" style="margin-bottom:14px"><button class="button secondary" data-finance-page="finance-unit-trust">${icons.reports}Open UAP</button></div>`}
-  <p class="exec-report-preview-note">Welfare is not a second bank. When a member pays UGX 425,000, the whole UGX 425,000 goes onto Centenary. UGX 25,000 is marked as welfare and UGX 400,000 as savings — both already sit in this Centenary balance. Deleting the receipt reverses the same full amount.</p>
+  <p class="exec-report-preview-note">Member savings receipts are posted in full to savings and Centenary. An authorized officer may separately deduct UGX 25,000 from savings once for a selected month. That is an internal transfer, not another Centenary receipt.</p>
   <div class="exec-module-metrics" style="margin-bottom:14px">${executiveModuleMetric("Centenary bank",money(f.stats?.currentBankBalance||f.cashPosition?.bankBalance||0),"green")}${executiveModuleMetric(`${welfareLabel} welfare in Centenary`,money(welfareOnBank),"blue")}${executiveModuleMetric("UAP account",money(f.stats?.uapBalance||f.cashPosition?.uapBalance||0),"violet")}${executiveModuleMetric("Money in loans",money(f.stats?.loansOutstanding||f.cashPosition?.loansOutstanding||0),"orange")}</div>
   <div class="finance-account-grid">${accounts.map(a=>{
     const isCentenary=a.accountCode==="GL-4104";
@@ -2197,7 +2237,7 @@ function configureFinanceIncomeAccounts(form) {
     select.innerHTML=members.map(m=>`<option value="${m.id}" data-due="${Number(m.due||0)}">${escapeHtml(m.memberNumber)} — ${escapeHtml(m.name)}</option>`).join("")||`<option value="">No members left to record</option>`;
     if(keepId&&[...select.options].some(o=>o.value===String(keepId)))select.value=String(keepId);
     const help=form.querySelector("[data-member-help]");
-    if(help)help.textContent=kind==="savings"?`${members.length} active members`:`${members.length} member${members.length===1?"":"s"} still to record`;
+    if(help)help.textContent=kind==="savings"?`${members.length} active members`:`${members.length} member${members.length===1?"":"s"} not yet recorded`;
     return members;
   };
   const refresh=()=>{
@@ -3633,6 +3673,7 @@ function dashboardView() {
   if (desk === "Finance Officer") return financeDashboardView();
   if (desk === "Credits Officer") return creditsDashboardView();
   if (desk === "Investment Officer") return investmentDashboardView();
+  if (desk === "Welfare Officer") return welfareOfficerDashboardView();
   if (state.role === "System Admin") return technicianDashboardView();
   const totalSavings = state.members.reduce((n, m) => n + m.savings, 0);
   const outstanding = state.loans.filter(l => ["active", "overdue"].includes(l.status)).reduce((n, l) => n + l.balance, 0);
@@ -4439,6 +4480,22 @@ function settingsView() {
 function settingRow(key,title,description,icon) { return `<div class="setting-row"><div class="setting-icon">${icons[icon]}</div><div class="setting-copy"><strong>${title}</strong><span>${description}</span></div><button class="toggle ${state.settings[key]?"on":""}" data-toggle="${key}" aria-label="${title}"></button></div>`; }
 
 function bind() {
+  document.querySelectorAll("[data-welfare-department-tab]").forEach(button=>button.addEventListener("click",async()=>{
+    const tab=button.dataset.welfareDepartmentTab;
+    state.welfareDepartmentTab=tab;render();
+    if(tab==="monthly"&&!state.welfareMonthly)await loadMonthlyWelfare(state.welfareMonthlyPeriod||welfareCurrentPeriod());
+  }));
+  document.querySelector("[data-welfare-month-select]")?.addEventListener("change",event=>loadMonthlyWelfare(event.target.value));
+  document.querySelectorAll("[data-welfare-manual-deduct]").forEach(button=>button.addEventListener("click",async()=>{
+    const member=button.dataset.memberName||"this member",before=Number(button.dataset.savings||0),period=state.welfareMonthlyPeriod||welfareCurrentPeriod();
+    if(!await confirmDialog(`Deduct UGX 25,000 from ${member}’s savings for ${period}? Their savings will change from ${money(before)} to ${money(Math.max(0,before-25000))}.`))return;
+    button.disabled=true;button.textContent="Posting…";
+    try{
+      const result=await api(`/api/welfare/monthly/${button.dataset.welfareManualDeduct}/deduct`,{method:"POST",body:JSON.stringify({period})});
+      state.welfareMonthly=await api(`/api/welfare/monthly?period=${encodeURIComponent(period)}`);render();
+      toast(`${result.member}: UGX 25,000 deducted for ${period}. Savings are now ${money(result.savingsAfter)}.`);
+    }catch(error){button.disabled=false;button.textContent="Deduct UGX 25,000";toast(error.message||"The welfare deduction could not be posted.");}
+  }));
   document.querySelectorAll("[data-welfare-month-payers]").forEach(el=>el.addEventListener("click",event=>{
     event.preventDefault();
     event.stopPropagation();
