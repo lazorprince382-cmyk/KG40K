@@ -5389,7 +5389,7 @@ function loanScheduleTimelineRows(details) {
     const emi=Math.round((principal+interest)*100)/100;
     const scheduleId=Number(row.scheduleId);
     const events=[
-      ...penalties.filter(event=>Number(event.scheduleId)===scheduleId).map(event=>({kind:"penalty",date:dateKey(event.assessedDate),amount:Number(event.amount||0)})),
+      ...penalties.filter(event=>Number(event.scheduleId)===scheduleId).map(event=>({kind:"penalty",date:dateKey(event.assessedDate),amount:Number(event.amount||0),wholePrincipalBasis:String(event.reason||"").startsWith("Post-maturity")})),
       ...(paymentsBySchedule.get(scheduleId)||[]).map(payment=>({kind:"payment",date:dateKey(payment.createdAt),amount:Number(payment.amount||0)})),
     ].filter(event=>event.date).sort((a,b)=>a.date.localeCompare(b.date)||(a.kind===b.kind?0:a.kind==="penalty"?-1:1));
     const rows=[`<tr class="${row.status==="overdue"?"is-overdue":row.status==="due"?"is-due":""}"><td>${row.installment}</td><td>${dateLabel(row.dueDate)}</td><td>—</td><td>${money(row.openingBalance)}</td><td>${money(principal)}</td><td>${money(interest)}</td><td>—</td><td class="cell-main">${money(emi)}</td><td>${money(emi)}</td><td>—</td><td>—</td><td>${status(row.status)}</td></tr>`];
@@ -5397,7 +5397,7 @@ function loanScheduleTimelineRows(details) {
     for(const event of events){
       if(event.kind==="penalty"){
         const due=Math.round((outstanding+event.amount)*100)/100;outstanding=due;
-        rows.push(`<tr><td></td><td>${dateLabel(event.date)}</td><td>—</td><td></td><td></td><td></td><td class="penalty-cell">${money(event.amount)}</td><td class="cell-main">${money(due)}</td><td>${money(outstanding)}</td><td>—</td><td>—</td><td>${status("overdue")}</td></tr>`);
+        rows.push(`<tr><td></td><td>${dateLabel(event.date)}${event.wholePrincipalBasis?`<br><small>5% of whole remaining principal</small>`:""}</td><td>—</td><td></td><td></td><td></td><td class="penalty-cell">${money(event.amount)}</td><td class="cell-main">${money(due)}</td><td>${money(outstanding)}</td><td>—</td><td>—</td><td>${status("overdue")}</td></tr>`);
       }else{
         const due=outstanding,paid=event.amount;
         outstanding=Math.round(Math.max(0,due-paid)*100)/100;

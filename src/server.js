@@ -6139,7 +6139,7 @@ app.post("/api/loans/:id/disburse",auth,asyncRoute(async(req,res)=>{
       WHERE loan_id=$1 AND type='Loan repayment' AND status='completed'
       ORDER BY created_at,id`,[loan.id]),
     query(`SELECT c.id,c.schedule_id AS "scheduleId",c.penalty_period AS "penaltyPeriod",
-        c.amount::float,c.paid_amount::float AS "paidAmount",c.status,
+        c.amount::float,c.paid_amount::float AS "paidAmount",c.status,c.reason,
         (c.penalty_period+1) AS "assessedDate"
       FROM loan_charges c WHERE c.loan_id=$1 AND c.charge_type='Late payment penalty'
       ORDER BY c.penalty_period,c.id`,[loan.id]),
