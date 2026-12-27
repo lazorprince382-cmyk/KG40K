@@ -143,23 +143,9 @@ async function applyMaryChristopherRepaymentCorrection() {
   }
 }
 
-async function applyJudePenaltyCorrection() {
-  const correctionPath = path.join(projectRoot, "database", "maintenance", "reconcile-jude-penalty-total.sql");
-  if (!fs.existsSync(correctionPath)) return;
-  const sql = fs.readFileSync(correctionPath, "utf8").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  try {
-    await transaction((client) => client.query(sql));
-    console.log("Jude penalty correction checked.");
-  } catch (error) {
-    // A one-off loan correction must not prevent the application from booting.
-    console.error("Jude penalty correction was not applied; app startup will continue:", error.message);
-  }
-}
-
 async function initialize({seedDemo=process.env.SEED_DEMO_DATA==="true"}={}) {
   await runMigrations();
   await applyMaryChristopherRepaymentCorrection();
-  await applyJudePenaltyCorrection();
   await ensureSeedSupportingDocs();
   if(seedDemo) {
     await seed();
