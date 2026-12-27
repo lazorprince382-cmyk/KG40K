@@ -23,7 +23,7 @@ const {
 } = require("./loan-security");
 const { getRunningLoan, getSavingsTargetStatus, getGuarantorEligibility } = require("./loan-eligibility");
 const { loadWelfareStanding, loadWelfareMonth, enforceOneMonthlyWelfareCharge } = require("./welfare-standing");
-const { chargeWelfareFromCoveredSavings, catchUpWelfareFromSavings, loadMemberSchedule, loadScheduleSettings, buildSchedule, monthIndex, monthKey, monthLabel } = require("./savings-schedule");
+const { chargeWelfareFromCoveredSavings, loadMemberSchedule, loadScheduleSettings, buildSchedule, monthIndex, monthKey, monthLabel } = require("./savings-schedule");
   const { buildStandingPdf, parseMemberId, loadReportMember } = require("./standing-reports");
 const { isHostingFeeCategory, loadHostingFeeStanding, paymentCycleId, startHostingCycleForMeeting, recordBanumbaOctober30Meeting, chargeBanumbaHostingFromSavings } = require("./hosting-fees");
 const { isComputerTechnician, applyJudeOctoberSurplusToShares, applyRalphShareCapital40000, pinLiveUapBalance, clearBogusUapStatementProfit, applyUapSeptOctBooks, registerTechnicianApi } = require("./technician-ops");
@@ -2238,7 +2238,7 @@ app.get("/api/finance/command-center",auth,requireFinance("view"),asyncRoute(asy
     membersPaid:welfareMonth.membersPaid,
     payers:welfareMonth.rows,
     heldOnCentenary:true,
-    note:"Record welfare separately under Income → Welfare contributions. Auto-chop from savings does not add extra Centenary cash. Cash welfare income posts to Centenary and the member welfare card."
+    note:"One UGX 25,000 welfare contribution may be taken from savings on the first day of each month. Past unpaid months are not caught up automatically."
   };
   const welfareStanding=await loadWelfareStanding();
   const displayBank=historicalPeriod
@@ -7469,10 +7469,8 @@ async function runScheduledMaintenance() {
   await transaction(async client=>{await accrueUnitTrustInterest(client);});
   await transaction(async client=>{
     await enforceOneMonthlyWelfareCharge(client);
-    const caught=await catchUpWelfareFromSavings(client);
-    if(caught.length)console.log(`Welfare catch-up from savings: ${caught.map(x=>`${x.name} ${x.period} ${x.amount}`).join(", ")}`);
     const charged=await chargeWelfareFromCoveredSavings(client);
-    if(charged.length)console.log(`Monthly welfare taken from covered savings: ${charged.map(x=>`${x.name} (${x.period})`).join(", ")}`);
+    if(charged.length)console.log(`Monthly welfare taken from savings: ${charged.map(x=>`${x.name} (${x.period})`).join(", ")}`);
   });
   await transaction(async client=>{
     const duplicates=await removeDuplicateBabiryeRepayment(client);

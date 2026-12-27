@@ -143,8 +143,13 @@ function isVicentName(name) {
 }
 
 async function chargeWelfareFromCoveredSavings(client) {
+  const today = (await client.query(`SELECT
+    (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date AS day,
+    EXTRACT(DAY FROM (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date)::int AS dayOfMonth`)).rows[0];
+  if (Number(today?.dayOfMonth) !== 1) return [];
   const settings = await loadScheduleSettings(client);
   const period = monthKey(settings.currentMonth);
+  const monthlyWelfare = 25000;
   const recorder = (await client.query(`SELECT id FROM users WHERE active=true
     ORDER BY CASE role WHEN 'Finance Officer' THEN 1 WHEN 'System Admin' THEN 2 WHEN 'Welfare Officer' THEN 3 ELSE 4 END, id LIMIT 1`)).rows[0];
   if (!recorder) return [];
@@ -159,7 +164,7 @@ async function chargeWelfareFromCoveredSavings(client) {
     FOR UPDATE OF m`, [settings.benchmarkDate, period])).rows;
   const charged = [];
   for (const member of candidates) {
-    if (Number(member.savings) < settings.welfareAmount) continue;
+    if (Number(member.savings) < monthlyWelfare) continue;
     const reference = `WCON-AUTO-${period}-${member.id}`;
     await client.query("SAVEPOINT auto_welfare");
     try {
@@ -168,14 +173,14 @@ async function chargeWelfareFromCoveredSavings(client) {
          contribution_date,recorded_by,verified_by,verified_at,verification_comment)
         VALUES ($1,$2,'Monthly Welfare Contribution',$3,$4,$4,'Savings surplus',$5,'verified',
           (CURRENT_TIMESTAMP AT TIME ZONE 'Africa/Kampala')::date,$6,$6,NOW(),$7)`,
-        [reference, member.id, period, settings.welfareAmount, `WRCPT-AUTO-${period}-${member.id}`, recorder.id,
+        [reference, member.id, period, monthlyWelfare, `WRCPT-AUTO-${period}-${member.id}`, recorder.id,
           `Taken automatically from savings at the start of ${monthLabel(settings.currentMonth)} so a later 425,000 deposit stays in savings`]);
-      await client.query("UPDATE members SET savings_balance=savings_balance-$1 WHERE id=$2", [settings.welfareAmount, member.id]);
+      await client.query("UPDATE members SET savings_balance=savings_balance-$1 WHERE id=$2", [monthlyWelfare, member.id]);
       await client.query(`INSERT INTO settings (key,value) VALUES ('welfareFundBalance',$1)
         ON CONFLICT (key) DO UPDATE SET value=(COALESCE(NULLIF(settings.value,''),'0')::numeric+$2)::text, updated_at=NOW()`,
-        [String(settings.welfareAmount), settings.welfareAmount]);
+        [String(monthlyWelfare), monthlyWelfare]);
       await client.query("RELEASE SAVEPOINT auto_welfare");
-      charged.push({ memberId: member.id, name: member.name, period, amount: settings.welfareAmount });
+      charged.push({ memberId: member.id, name: member.name, period, amount: monthlyWelfare });
     } catch (error) {
       await client.query("ROLLBACK TO SAVEPOINT auto_welfare");
       if (error.code !== "23505") throw error;
@@ -257,6 +262,4 @@ module.exports = {
   buildSchedule,
   loadMemberSchedule,
   chargeWelfareFromCoveredSavings,
-  catchUpWelfareFromSavings,
-  isVicentName,
 };
