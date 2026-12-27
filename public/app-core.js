@@ -3851,10 +3851,41 @@ function isSelectableActiveMember(m){
 }
 function memberDirectoryRow(m){
   const hasPhoto=Boolean(m.hasProfilePhoto||m.hasPassportPhoto);
+  const canEdit=state.permissions.includes("member:manage")||state.permissions.includes("user:manage");
   const avatar=hasPhoto
     ?`<button type="button" class="avatar green member-photo-btn" data-member-photo="${m.databaseId||m.memberId||""}" data-member-name="${escapeHtml(m.name)}" title="View photo"><img src="/api/members/${m.databaseId||m.memberId}/photo" alt="${escapeHtml(m.name)}"></button>`
     :`<div class="avatar green">${m.initials||initials(m.name)}</div>`;
-  return `<tr><td><div class="member-cell">${avatar}<div><div class="cell-main">${escapeHtml(m.name)}</div><div class="cell-sub">${escapeHtml(m.id)}</div></div></div></td><td><div class="cell-main">${escapeHtml(memberPhoneLabel(m.phone))}</div></td><td>${m.joined?new Date(m.joined).toLocaleDateString():"—"}</td><td class="cell-main mono">${money(m.savings)}</td><td class="mono">${money(m.welfareSinceJoin||0)}</td><td class="mono">${money(m.shares)}</td><td>${status(m.status)}</td><td><div class="table-actions"><button class="mini-btn" title="Open member dashboard" data-open-member-dashboard="${m.databaseId||m.memberId||""}">${icons.eye}</button></div></td></tr>`;
+  return `<tr><td><div class="member-cell">${avatar}<div><div class="cell-main">${escapeHtml(m.name)}</div><div class="cell-sub">${escapeHtml(m.id)}</div></div></div></td><td><div class="cell-main">${escapeHtml(memberPhoneLabel(m.phone))}</div></td><td>${m.joined?new Date(m.joined).toLocaleDateString():"—"}</td><td class="cell-main mono">${money(m.savings)}</td><td class="mono">${money(m.welfareSinceJoin||0)}</td><td class="mono">${money(m.shares)}</td><td>${status(m.status)}</td><td><div class="table-actions">${canEdit?`<button class="mini-btn" title="Edit member details, balances or status" aria-label="Edit ${escapeHtml(m.name)}" data-edit-member="${m.databaseId||m.memberId||""}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m14 5 5 5M4 20l4.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L4 20Z"/></svg></button>`:""}<button class="mini-btn" title="Open member dashboard" data-open-member-dashboard="${m.databaseId||m.memberId||""}">${icons.eye}</button></div></td></tr>`;
+}
+function openMemberEditModal(memberId){
+  const member=(state.members||[]).find(item=>String(item.databaseId||item.memberId)===String(memberId));
+  if(!member)return toast("Member record not found.");
+  const currentStatus=String(member.status||"active").toLowerCase();
+  const statusOptions=["active","inactive","exited","left","withdrawn"];
+  const options=statusOptions.map(value=>`<option value="${value}" ${value===currentStatus?"selected":""}>${value[0].toUpperCase()+value.slice(1)}</option>`).join("");
+  closeModal();
+  document.body.insertAdjacentHTML("beforeend",`<div class="modal-backdrop" id="modal-backdrop"><div class="modal exec-register-modal" role="dialog" aria-modal="true"><div class="modal-head"><div><h2>Edit member</h2><p>${escapeHtml(member.id||"")} · ${escapeHtml(member.name||"")}</p></div><button class="modal-close" data-close aria-label="Close dialog">${icons.x}</button></div>
+    <form class="form" data-form="member-edit"><input type="hidden" name="memberId" value="${Number(member.databaseId||member.memberId)}">
+      <div class="form-grid"><div class="field full"><label>Member name</label><input name="fullName" value="${escapeHtml(member.name||"")}" required maxlength="160"></div>
+      <div class="field"><label>Savings balance (UGX)</label><input name="savings" type="number" min="0" step="0.01" value="${Number(member.savings||0)}" required></div>
+      <div class="field"><label>Share capital (UGX)</label><input name="shares" type="number" min="0" step="0.01" value="${Number(member.shares||0)}" required></div>
+      <div class="field"><label>Member status</label><select name="status">${options}</select></div>
+      <div class="field full"><label>Reason for this correction</label><textarea name="reason" required maxlength="500" placeholder="Explain why the member record is being corrected"></textarea></div></div>
+      <p class="page-subtitle">Balance corrections update the member record and are logged with the reason. They do not record cash received or move money in the bank account.</p>${formActions("Save member changes")}
+    </form></div></div>`);
+  const backdrop=document.getElementById("modal-backdrop");
+  backdrop.querySelector("[data-close]")?.addEventListener("click",closeModal);
+  backdrop.addEventListener("click",event=>{if(event.target===backdrop)closeModal();});
+  backdrop.querySelector("[data-form=member-edit]")?.addEventListener("submit",saveMemberEdit);
+}
+async function saveMemberEdit(event){
+  event.preventDefault();
+  const form=event.currentTarget,button=form.querySelector("button[type=submit]"),data=Object.fromEntries(new FormData(form));
+  button.disabled=true;button.textContent="Saving…";
+  try{
+    const result=await api(`/api/members/${data.memberId}`,{method:"PATCH",body:JSON.stringify({fullName:data.fullName,savings:data.savings,shares:data.shares,status:data.status,reason:data.reason})});
+    closeModal();await refreshData();render();toast(`${result.fullName} member record updated and logged.`);
+  }catch(error){button.disabled=false;button.textContent="Try again";toast(error.message||"Member changes could not be saved.");}
 }
 function membersView() {
   const filter=state.memberFilter||"all";
@@ -4483,6 +4514,7 @@ function settingsView() {
 function settingRow(key,title,description,icon) { return `<div class="setting-row"><div class="setting-icon">${icons[icon]}</div><div class="setting-copy"><strong>${title}</strong><span>${description}</span></div><button class="toggle ${state.settings[key]?"on":""}" data-toggle="${key}" aria-label="${title}"></button></div>`; }
 
 function bind() {
+  document.querySelectorAll("[data-edit-member]").forEach(button=>button.addEventListener("click",()=>openMemberEditModal(button.dataset.editMember)));
   document.querySelectorAll("[data-welfare-department-tab]").forEach(button=>button.addEventListener("click",async()=>{
     const tab=button.dataset.welfareDepartmentTab;
     state.welfareDepartmentTab=tab;render();

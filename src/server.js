@@ -5151,6 +5151,42 @@ app.get("/api/users",auth,permit("user:manage"),asyncRoute(async(req,res)=>{
     branches:(await query("SELECT * FROM branches WHERE active=true")).rows,
     departments:(await query("SELECT id,code,name FROM departments WHERE active=true ORDER BY sort_order")).rows});
 }));
+app.patch("/api/members/:memberId",auth,permit("member:manage","user:manage"),asyncRoute(async(req,res)=>{
+  const memberId=Number(req.params.memberId),body=req.body||{};
+  const fullName=String(body.fullName||"").trim(),reason=String(body.reason||"").trim();
+  const savings=Number(body.savings),shares=Number(body.shares),status=String(body.status||"").trim().toLowerCase();
+  if(!Number.isSafeInteger(memberId)||memberId<1)return res.status(400).json({error:"Choose a valid member"});
+  if(fullName.length<2||fullName.length>160)return res.status(400).json({error:"Member name must be between 2 and 160 characters"});
+  if(!Number.isFinite(savings)||savings<0||savings>999999999999999.99)return res.status(400).json({error:"Enter a valid non-negative savings balance"});
+  if(!Number.isFinite(shares)||shares<0||shares>999999999999999.99)return res.status(400).json({error:"Enter a valid non-negative share capital balance"});
+  if(!["active","inactive","exited","left","withdrawn","suspended"].includes(status))return res.status(400).json({error:"Choose a valid member status"});
+  if(reason.length<3||reason.length>500)return res.status(400).json({error:"Enter a reason between 3 and 500 characters"});
+  const updated=await transaction(async client=>{
+    const existing=(await client.query(`SELECT id,member_number,full_name,savings_balance::numeric AS savings,
+      share_capital::numeric AS shares,status FROM members WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`,[memberId])).rows[0];
+    if(!existing)throw Object.assign(new Error("Member not found"),{status:404});
+    const nextSavings=savings.toFixed(2),nextShares=shares.toFixed(2);
+    await client.query(`UPDATE members SET full_name=$1,savings_balance=$2::numeric,share_capital=$3::numeric,status=$4 WHERE id=$5`,
+      [fullName,nextSavings,nextShares,status,memberId]);
+    await client.query(`UPDATE users SET full_name=$1,active=CASE WHEN $2='active' THEN active ELSE false END WHERE member_id=$3`,
+      [fullName,status,memberId]);
+    const changes=[
+      ["full_name",existing.full_name,fullName],
+      ["savings_balance",Number(existing.savings).toFixed(2),nextSavings],
+      ["share_capital",Number(existing.shares).toFixed(2),nextShares],
+      ["status",existing.status,status]
+    ].filter(([,before,after])=>String(before??"")!==String(after??""));
+    for(const [field,oldValue,newValue] of changes){
+      await client.query(`INSERT INTO member_admin_changes(member_id,field_key,old_value,new_value,reason,changed_by)
+        VALUES($1,$2,$3,$4,$5,$6)`,[memberId,field,String(oldValue??""),String(newValue??""),reason,req.user.id]);
+    }
+    return {id:memberId,memberNumber:existing.member_number,fullName,savings:Number(nextSavings),shares:Number(nextShares),status,changes};
+  });
+  await audit({userId:req.user.id,action:"MEMBER_ADMIN_CORRECTED",entityType:"member",entityId:String(memberId),
+    details:`${updated.memberNumber}: ${updated.changes.map(([field,before,after])=>`${field} ${before} → ${after}`).join("; ")||"No field changes"}. Reason: ${reason}`,
+    ip:req.ip,userAgent:req.get("user-agent")});
+  res.json(updated);
+}));
 app.post("/api/members",auth,permit("member:manage","user:manage"),asyncRoute(async(req,res)=>{
   const b=req.body||{};
   const fullName=String(b.fullName||"").trim();
